@@ -48,6 +48,7 @@ MarkerRef InputController::pickProjectedPinNear(const OverlayAppState& st, float
 
 void InputController::nudgeSyncDelay(OverlayAppState& st, int steps) {
     if (steps == 0) return;
+    st.cfg.autoSync = false;
     st.cfg.syncDelayMs = std::clamp(st.cfg.syncDelayMs + steps * 5, -50, 150);
     st.saveConfig();
     wchar_t buf[160];
@@ -346,6 +347,7 @@ void InputController::executeButton(OverlayAppState& st, SharedBridge& bridge, c
         case SET_OFFSET_RESET:
             st.cfg.offsetWx = 0.0;
             st.cfg.offsetWy = 0.0;
+            st.cfg.autoSync = true;
             st.cfg.syncDelayMs = 40;
             st.saveConfig();
             st.showToast(tr(st, "input.reset_world_offset_0_0_sync"));

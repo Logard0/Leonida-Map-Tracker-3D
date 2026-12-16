@@ -196,6 +196,22 @@ NativeMapSnapshot lerpSnapshot(const NativeMapSnapshot& a, const NativeMapSnapsh
     return r;
 }
 
+// Estimate the D3D12/DXGI presentation lag between when the game updates the map camera
+// matrices in memory and when that frame actually scans out on screen:
+//   - Standard pipeline (no Frame Generation): ~1.15 game frames minus ~6ms overlay lead.
+//   - Frame Generation (DLSS-G / XeSS-FG / FSR-FG): adds ~0.7 frames of interpolation buffering
+//     (~1.85 game frames minus ~6ms overlay lead).
+int computeAutoSyncDelayMs(double estGameFrameSec) {
+    const bool fgLoaded =
+        (GetModuleHandleW(L"sl.dlss_g.dll") != nullptr) ||
+        (GetModuleHandleW(L"nvngx_dlssg.dll") != nullptr) ||
+        (GetModuleHandleW(L"libxess_fg.dll") != nullptr) ||
+        (GetModuleHandleW(L"amd_fidelityfx_framegeneration_dx12.dll") != nullptr);
+    const double frameMs = std::clamp(estGameFrameSec * 1000.0, 5.0, 66.7);
+    const double rawMs = fgLoaded ? (frameMs * 1.85 - 6.0) : (frameMs * 1.15 - 6.0);
+    return std::clamp(static_cast<int>(std::lround(rawMs)), 0, 150);
+}
+
 }  // namespace
 
 bool NativeMapSnapshot::resolveProjectionExtent(float clientW, float clientH) {
@@ -434,6 +450,10 @@ bool NativeMapCamReader::poll(NativeMapSnapshot& out) {
 bool NativeMapCamReader::readObjects(void* camOut, void* mgrOut, size_t bytes) const {
     if (!ptrOk(m_lastCam) || !ptrOk(m_lastMgr)) return false;
     return copyBlockSeh(m_lastCam, camOut, bytes) && copyBlockSeh(m_lastMgr, mgrOut, bytes);
+}
+
+int NativeMapCamReader::autoSyncDelayMs() const {
+    return computeAutoSyncDelayMs(m_syncBuf.estGameFrameSec());
 }
 
 bool NativeMapCamReader::pollSynced(double nowSec, int syncDelayMs, NativeMapSnapshot& out) {

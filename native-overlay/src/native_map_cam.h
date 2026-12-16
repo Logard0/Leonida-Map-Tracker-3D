@@ -123,6 +123,7 @@ public:
     bool holdLast(double nowSec, int delayMs, NativeMapSnapshot& out) const;
 
     size_t size() const { return m_samples.size(); }
+    double estGameFrameSec() const { return m_estGameFrameSec; }
 
 private:
     struct Entry {
@@ -142,6 +143,9 @@ public:
 
     // Poll with tear-free read + latency-compensated interpolation
     bool pollSynced(double nowSec, int syncDelayMs, NativeMapSnapshot& out);
+
+    // Estimate optimal pipeline latency compensation from live map frame time + active Frame Generation
+    int autoSyncDelayMs() const;
 
     // Research: copies the first `bytes` bytes of the map camera and map manager objects seen by the
     // last poll (read-only, fault-safe). False when the map is not open.

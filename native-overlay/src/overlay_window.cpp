@@ -431,6 +431,9 @@ void OverlayWindow::threadMain() {
         lastTime = now;
 
         // Read the live native world map camera with tear-free check + latency compensation
+        if (m_state.cfg.autoSync) {
+            m_state.cfg.syncDelayMs = m_mapCam.autoSyncDelayMs();
+        }
         m_mapCam.pollSynced(nowSec, m_state.cfg.syncDelayMs, m_state.nativeMap);
         if (m_bridge) {
             m_bridge->nativeMapOpen.store(m_state.nativeMap.active, std::memory_order_relaxed);

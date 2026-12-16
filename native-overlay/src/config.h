@@ -51,6 +51,7 @@ struct Config {
     float overlayOpacity   = 0.94f;
     float menuOpacity      = 0.94f;
     int syncDelayMs        = 40;     // Pipeline latency compensation in ms (-50..150, live-tunable via '[' / ']')
+    bool autoSync          = true;   // Auto-estimate syncDelayMs from live map frame time + Frame Generation
     double offsetWx        = 0.0;
     double offsetWy        = 0.0;
 
