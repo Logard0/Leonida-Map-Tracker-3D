@@ -212,7 +212,19 @@ void UiRenderer::renderNativeMapPins(ID2D1DeviceContext* dc, OverlayAppState& st
 
     // Safe margin so icons don't overlap the game's very top/bottom edge HUD bars unnecessarily
     const float margin = 24.0f;
-    st.visiblePins.reserve(512);
+    if (st.visiblePins.capacity() < 512) st.visiblePins.reserve(512);
+    m_drawPins.clear();
+    if (m_drawPins.capacity() < 512) m_drawPins.reserve(512);
+
+    // Screen-space grid decimation prevents drawing dozens of stacked icons on the same pixel
+    // when zoomed out. Each cell stores a 2-bit occupancy mask: bit 0 = uncollected pin present,
+    // bit 1 = collected pin present (an uncollected pin takes priority over collected pins).
+    const float cellSz = std::max(6.0f, baseR * 0.85f);
+    const float invCell = 1.0f / cellSz;
+    const int gridW = std::max(1, static_cast<int>((st.viewW + margin * 2.0f) * invCell) + 2);
+    const int gridH = std::max(1, static_cast<int>((st.viewH + margin * 2.0f) * invCell) + 2);
+    const size_t gridCount = static_cast<size_t>(gridW) * static_cast<size_t>(gridH);
+    m_gridOcc.assign(gridCount, 0);
 
     auto projectDataset = [&](const Dataset& ds) {
         if (!ds.loaded) return;
@@ -229,16 +241,111 @@ void UiRenderer::renderNativeMapPins(ID2D1DeviceContext* dc, OverlayAppState& st
             if (sx < -margin || sx > st.viewW + margin || sy < -margin || sy > st.viewH + margin) continue;
 
             MarkerRef ref{ds.source, i};
-            st.visiblePins.push_back({ref, sx, sy, coll});
+            const bool isSpecial = (ref == st.hoveredMarker || ref == st.pinnedMarker);
+            if (!isSpecial) {
+                int gx = static_cast<int>((sx + margin) * invCell);
+                int gy = static_cast<int>((sy + margin) * invCell);
+                if (gx >= 0 && gx < gridW && gy >= 0 && gy < gridH) {
+                    uint8_t& cell = m_gridOcc[static_cast<size_t>(gy) * static_cast<size_t>(gridW) + static_cast<size_t>(gx)];
+                    const uint8_t bit = coll ? 2u : 1u;
+                    // Skip if an uncollected pin already occupies this cell, or another collected pin does
+                    if ((cell & 1u) != 0 || (coll && (cell & 2u) != 0)) continue;
+                    cell |= bit;
+                }
+            }
 
-            if (ref == st.hoveredMarker || ref == st.pinnedMarker) continue;  // draw highlighted on top later
+            st.visiblePins.push_back({ref, sx, sy, coll});
+            if (isSpecial) continue;  // draw highlighted on top later
+
             const Category* cat = (m.catIndex >= 0) ? &ds.categories[m.catIndex] : nullptr;
-            renderMarkerIcon(dc, icons, ds.source, cat, sx, sy, baseR, coll, false, alpha);
+            m_drawPins.push_back({sx, sy, ds.source, cat, coll});
         }
     };
 
     if (st.cfg.source == MapSource::Gamersky || st.cfg.source == MapSource::Both) projectDataset(st.data.gamersky);
     if (st.cfg.source == MapSource::MapGenie || st.cfg.source == MapSource::Both) projectDataset(st.data.mapgenie);
+
+    // 4-pass batched rendering: interleaving FillEllipse / DrawEllipse / DrawBitmap per marker
+    // breaks Direct2D's GPU sprite batch on every pin. Grouping by primitive type and atlas
+    // keeps hundreds of DrawBitmap calls in a single GPU batch.
+    const float bgR = baseR + 1.6f;
+    const float iconR = baseR * 0.90f;
+    const float fallbackR = baseR * 0.78f;
+    const bool drawRings = (m_drawPins.size() <= 350);
+    const bool drawCheckmarks = (m_drawPins.size() <= 400);
+
+    // Pass 1: Dark circular backdrops (single SetColor per alpha bucket)
+    m_brush->SetColor(rgba(0x0A0E17, 0.84f * alpha));
+    for (const auto& p : m_drawPins) {
+        if (!p.collected) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(p.sx, p.sy), bgR, bgR), m_brush.Get());
+        }
+    }
+    m_brush->SetColor(rgba(0x0A0E17, 0.84f * 0.40f * alpha));
+    for (const auto& p : m_drawPins) {
+        if (p.collected) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(p.sx, p.sy), bgR, bgR), m_brush.Get());
+        }
+    }
+
+    // Pass 2: Colored outline rings (when zoomed in enough to see them clearly)
+    if (drawRings) {
+        for (const auto& p : m_drawPins) {
+            ID2D1Bitmap* atlas = (p.src == MapSource::MapGenie) ? icons.mapgenieAtlas() : icons.gamerskyAtlas();
+            if (atlas && p.cat && p.cat->iconRect.valid()) {
+                float effAlpha = (p.collected ? 0.40f : 1.0f) * alpha;
+                m_brush->SetColor(rgba(p.cat->rgb, 0.90f * effAlpha));
+                dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(p.sx, p.sy), bgR, bgR), m_brush.Get(), 1.3f);
+            }
+        }
+    }
+
+    // Pass 3: Back-to-back DrawBitmap calls grouped by atlas so Direct2D batches them on GPU
+    auto drawAtlasPass = [&](MapSource targetSrc, ID2D1Bitmap* atlas) {
+        if (!atlas) return;
+        for (const auto& p : m_drawPins) {
+            if (p.src != targetSrc || !p.cat || !p.cat->iconRect.valid()) continue;
+            float effAlpha = (p.collected ? 0.40f : 1.0f) * alpha;
+            D2D1_RECT_F srcR = D2D1::RectF(
+                static_cast<float>(p.cat->iconRect.x),
+                static_cast<float>(p.cat->iconRect.y),
+                static_cast<float>(p.cat->iconRect.x + p.cat->iconRect.w),
+                static_cast<float>(p.cat->iconRect.y + p.cat->iconRect.h)
+            );
+            D2D1_RECT_F dstR = D2D1::RectF(p.sx - iconR, p.sy - iconR, p.sx + iconR, p.sy + iconR);
+            dc->DrawBitmap(atlas, dstR, effAlpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, srcR);
+        }
+    };
+    drawAtlasPass(MapSource::MapGenie, icons.mapgenieAtlas());
+    drawAtlasPass(MapSource::Gamersky, icons.gamerskyAtlas());
+
+    // Pass 4: Fallback dots for markers without an atlas icon + collected checkmarks
+    for (const auto& p : m_drawPins) {
+        ID2D1Bitmap* atlas = (p.src == MapSource::MapGenie) ? icons.mapgenieAtlas() : icons.gamerskyAtlas();
+        if (!atlas || !p.cat || !p.cat->iconRect.valid()) {
+            float effAlpha = (p.collected ? 0.40f : 1.0f) * alpha;
+            uint32_t col = p.cat ? p.cat->rgb : 0x38E8FF;
+            m_brush->SetColor(rgba(col, effAlpha));
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(p.sx, p.sy), fallbackR, fallbackR), m_brush.Get());
+        }
+    }
+    if (drawCheckmarks) {
+        m_brush->SetColor(rgba(0x28D17C, 0.96f * alpha));
+        for (const auto& p : m_drawPins) {
+            if (!p.collected) continue;
+            float bx = p.sx + baseR * 0.72f;
+            float by = p.sy - baseR * 0.72f;
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 4.4f, 4.4f), m_brush.Get());
+        }
+        m_brush->SetColor(rgba(0xFFFFFF, 0.96f * alpha));
+        for (const auto& p : m_drawPins) {
+            if (!p.collected) continue;
+            float bx = p.sx + baseR * 0.72f;
+            float by = p.sy - baseR * 0.72f;
+            dc->DrawLine(D2D1::Point2F(bx - 2.0f, by), D2D1::Point2F(bx - 0.3f, by + 1.7f), m_brush.Get(), 1.4f);
+            dc->DrawLine(D2D1::Point2F(bx - 0.3f, by + 1.7f), D2D1::Point2F(bx + 2.3f, by - 1.7f), m_brush.Get(), 1.4f);
+        }
+    }
 
     // Draw Hovered marker & tooltip on top
     if (st.hoveredMarker.valid() && st.hoveredMarker != st.pinnedMarker) {

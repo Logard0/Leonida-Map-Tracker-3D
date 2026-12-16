@@ -395,15 +395,25 @@ void OverlayWindow::threadMain() {
     auto lastTime = std::chrono::steady_clock::now();
     MapProjectionExtent projectionExtent;
     float loggedProjectionW = 0.0f, loggedProjectionH = 0.0f;
+    // Dirty-frame tracking: skip redundant Direct2D draws & DXGI Present() calls while the
+    // map camera, overlay settings, and selection state are completely static.
+    bool hasPrevRender = false;
+    Mat4Col prevComposite{};
+    float prevZPlane = 0.0f;
+    float prevVpW = 0.0f, prevVpH = 0.0f;
+    int prevWidth = 0, prevHeight = 0;
+    float prevDpi = 0.0f;
+    bool prevNativeActive = false, prevInInterior = false, prevOverlayEnabled = false, prevFaded = false;
+    bool prevShowBanner = false, prevShowTracker = false, prevHideCollected = false;
+    bool prevMenuOpen = false, prevShowNearbyHud = false, prevHadToast = false;
+    int prevSyncDelay = 0;
+    float prevIconScale = 0.0f, prevOpacity = 0.0f;
+    MapSource prevSource = MapSource::MapGenie;
+    MarkerRef prevHovered{}, prevPinned{};
+    size_t prevCollectedCount = 0;
+
     MSG msg{};
     while (m_running.load() && (!m_bridge || !m_bridge->shutdownRequested.load())) {
-        // Wait for previous flip scanout BEFORE sampling camera so our matrix timestamp has minimal jitter
-        if (m_visible && m_frameLatencyWaitable && !m_latencyTokenConsumed) {
-            if (WaitForSingleObjectEx(m_frameLatencyWaitable, 50, TRUE) == WAIT_OBJECT_0) {
-                m_latencyTokenConsumed = true;
-            }
-        }
-
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 m_running.store(false);
@@ -583,17 +593,84 @@ void OverlayWindow::threadMain() {
         }
 
         if (m_visible && m_d2dCtx && m_swapChain) {
-            float viewW = static_cast<float>(m_width) * (96.0f / m_dpi);
-            float viewH = static_cast<float>(m_height) * (96.0f / m_dpi);
-            m_ui.render(m_d2dCtx.Get(), m_state, m_icons, tel, viewW, viewH);
-            HRESULT hr = m_swapChain->Present(1, 0);
-            if (SUCCEEDED(hr)) {
-                m_latencyTokenConsumed = false;
-            } else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-                initGraphics(m_width, m_height);
+            const size_t curCollectedCount = m_state.data.progress.collected.size();
+            const bool hasToast = m_state.toastTimer > 0.0;
+            const bool animatedOrInteractive = m_state.menuOpen || m_state.pinnedMarker.valid() ||
+                                               hasToast || m_state.cfg.showNearbyHud ||
+                                               m_state.cfg.cursorProbe > 0;
+            const bool stateChanged = !hasPrevRender ||
+                !prevComposite.equals(m_state.nativeMap.fullComposite) ||
+                prevZPlane != m_state.nativeMap.zPlane ||
+                prevVpW != m_state.nativeMap.vpW || prevVpH != m_state.nativeMap.vpH ||
+                prevWidth != m_width || prevHeight != m_height || prevDpi != m_dpi ||
+                prevNativeActive != m_state.nativeMap.active ||
+                prevInInterior != m_state.nativeMap.inInterior ||
+                prevMenuOpen != m_state.menuOpen ||
+                prevShowNearbyHud != m_state.cfg.showNearbyHud ||
+                prevHadToast != hasToast ||
+                prevOverlayEnabled != m_state.cfg.overlayEnabled ||
+                prevFaded != tel.screenFadedOut ||
+                prevShowBanner != m_state.cfg.showMapBanner ||
+                prevShowTracker != m_state.cfg.showTracker ||
+                prevHideCollected != m_state.cfg.hideCollected ||
+                prevSyncDelay != m_state.cfg.syncDelayMs ||
+                prevIconScale != m_state.cfg.iconScale ||
+                prevOpacity != m_state.cfg.overlayOpacity ||
+                prevSource != m_state.cfg.source ||
+                prevHovered != m_state.hoveredMarker ||
+                prevPinned != m_state.pinnedMarker ||
+                prevCollectedCount != curCollectedCount;
+            const bool shouldRender = animatedOrInteractive || stateChanged;
+
+            if (shouldRender) {
+                // Only wait on the DXGI frame-latency waitable right before an actual render/Present
+                // so clean/idle frames never block on swapchain scanout.
+                if (m_frameLatencyWaitable && !m_latencyTokenConsumed) {
+                    if (WaitForSingleObjectEx(m_frameLatencyWaitable, 50, TRUE) == WAIT_OBJECT_0) {
+                        m_latencyTokenConsumed = true;
+                    }
+                }
+                float viewW = static_cast<float>(m_width) * (96.0f / m_dpi);
+                float viewH = static_cast<float>(m_height) * (96.0f / m_dpi);
+                m_ui.render(m_d2dCtx.Get(), m_state, m_icons, tel, viewW, viewH);
+                HRESULT hr = m_swapChain->Present(1, 0);
+                if (SUCCEEDED(hr)) {
+                    m_latencyTokenConsumed = false;
+                    hasPrevRender = true;
+                    prevComposite = m_state.nativeMap.fullComposite;
+                    prevZPlane = m_state.nativeMap.zPlane;
+                    prevVpW = m_state.nativeMap.vpW;
+                    prevVpH = m_state.nativeMap.vpH;
+                    prevWidth = m_width;
+                    prevHeight = m_height;
+                    prevDpi = m_dpi;
+                    prevNativeActive = m_state.nativeMap.active;
+                    prevInInterior = m_state.nativeMap.inInterior;
+                    prevMenuOpen = m_state.menuOpen;
+                    prevShowNearbyHud = m_state.cfg.showNearbyHud;
+                    prevHadToast = hasToast;
+                    prevOverlayEnabled = m_state.cfg.overlayEnabled;
+                    prevFaded = tel.screenFadedOut;
+                    prevShowBanner = m_state.cfg.showMapBanner;
+                    prevShowTracker = m_state.cfg.showTracker;
+                    prevHideCollected = m_state.cfg.hideCollected;
+                    prevSyncDelay = m_state.cfg.syncDelayMs;
+                    prevIconScale = m_state.cfg.iconScale;
+                    prevOpacity = m_state.cfg.overlayOpacity;
+                    prevSource = m_state.cfg.source;
+                    prevHovered = m_state.hoveredMarker;
+                    prevPinned = m_state.pinnedMarker;
+                    prevCollectedCount = curCollectedCount;
+                } else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+                    hasPrevRender = false;
+                    initGraphics(m_width, m_height);
+                }
+            } else {
+                Sleep(8);
             }
         } else {
-            Sleep(16);
+            hasPrevRender = false;
+            Sleep(33);
         }
     }
 

@@ -38,6 +38,19 @@ private:
 
     static D2D1_COLOR_F rgba(uint32_t rgb, float a = 1.0f);
 
+    struct DrawPin {
+        float sx = 0.0f;
+        float sy = 0.0f;
+        MapSource src = MapSource::MapGenie;
+        const Category* cat = nullptr;
+        bool collected = false;
+    };
+
+    std::vector<DrawPin> m_drawPins;
+    // Screen-space occupancy grid for zoomed-out pin decimation (2-bit mask per cell:
+    // bit 0 = an uncollected pin already occupies this cell, bit 1 = a collected pin does).
+    std::vector<uint8_t> m_gridOcc;
+
     Microsoft::WRL::ComPtr<ID2D1Factory1> m_d2dFactory;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwrite;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontTitle;

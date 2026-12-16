@@ -383,6 +383,7 @@ void scriptMain() {
     uint64_t pathNextTick = 0;
     const bool hasCharacterInventory = vh::nativeAvailable(ID_INVENTORY_GET_CHARACTER_ID);
     size_t opCursor = 0, kitCursor = 0;
+    bool inventoriesRefreshed = false;
     uint64_t extraResumeTick = 0;
     bool extraSummaryLogged = false;
     size_t extraLastTotal = 0;
@@ -518,23 +519,32 @@ void scriptMain() {
 
         g_bridge.updateTelemetry(tel);
 
-        // 4. Ask the game which collectibles are found (once a save is running)
+        // 4. Ask the game which collectibles are found (once a save is running).
+        // Share a single per-tick native call budget across sections 4, 4b, and 4c so periodic
+        // sync passes never align on the same script tick and burst 60+ native calls in one frame.
         pedValidTicks = tel.valid ? pedValidTicks + 1 : 0;
+        int syncNativeBudget = scanBaselineDone ? 12 : 16;
         if (!scanHashes.empty() && pedValidTicks > 120 && ticks >= scanResumeTick &&
             g_bridge.gameSyncEnabled.load(std::memory_order_relaxed)) {
-            for (int n = 0; n < 12 && scanCursor < scanHashes.size(); ++n, ++scanCursor) {
+            int colBudget = std::min(syncNativeBudget, scanBaselineDone ? 8 : 16);
+            while (colBudget > 0 && scanCursor < scanHashes.size()) {
+                const size_t idx = scanCursor++;
                 if (!counters.empty() && !scanBaselineDone) {
-                    scanCategory[scanCursor] = vh::invoke<uint32_t>(ID_COLLECTABLE_GET_CATEGORY, scanHashes[scanCursor]);
+                    scanCategory[idx] = vh::invoke<uint32_t>(ID_COLLECTABLE_GET_CATEGORY, scanHashes[idx]);
+                    --colBudget;
+                    --syncNativeBudget;
                 }
-                if (scanReported[scanCursor]) continue;
-                if (vh::invoke<int>(ID_COLLECTABLE_GET_NUM_FOUND, scanHashes[scanCursor]) > 0) {
-                    scanReported[scanCursor] = true;
-                    if (!scanByPosition[scanCursor] || !scanBaselineDone) {
+                if (scanReported[idx]) continue;
+                --colBudget;
+                --syncNativeBudget;
+                if (vh::invoke<int>(ID_COLLECTABLE_GET_NUM_FOUND, scanHashes[idx]) > 0) {
+                    scanReported[idx] = true;
+                    if (!scanByPosition[idx] || !scanBaselineDone) {
                         // 'p' items found before this session: no position, only a learnt marker
                         // or a complete pool can tick them (overlay thread)
-                        g_bridge.pushFound(scanHashes[scanCursor]);
+                        g_bridge.pushFound(scanHashes[idx]);
                     } else if (tel.valid) {
-                        g_bridge.pushFoundAt(scanHashes[scanCursor], tel.wx, tel.wy);
+                        g_bridge.pushFoundAt(scanHashes[idx], tel.wx, tel.wy);
                     }
                 }
             }
@@ -546,11 +556,13 @@ void scriptMain() {
                     }
                     const int found = vh::invoke<int>(ID_COLLECTABLE_CATEGORY_GET_NUM_FOUND,
                                                       static_cast<uint64_t>(counter.category), static_cast<uint64_t>(0));
+                    --syncNativeBudget;
                     const int unexplained = found - known;
                     // The whole category found and as many markers as the game has items: all of them
                     if (!counter.completeSent && hasCategoryTotal && counter.poolSize > 0 && found == counter.poolSize &&
                         vh::invoke<int>(ID_COLLECTABLE_CATEGORY_GET_NUM_COLLECTABLES,
                                         static_cast<uint64_t>(counter.category), static_cast<uint64_t>(0)) == counter.poolSize) {
+                        --syncNativeBudget;
                         counter.completeSent = true;
                         g_bridge.pushFound(counter.category);
                         vh::log("Game sync: category %08X (%s) complete, its %d markers ticked",
@@ -589,8 +601,10 @@ void scriptMain() {
 
         // 4b. Gang locations cleared and weapon kits owned
         if ((!opHashes.empty() || !kitHashes.empty()) && scanBaselineDone && pedValidTicks > 120 &&
-            ticks >= extraResumeTick && g_bridge.gameSyncEnabled.load(std::memory_order_relaxed)) {
-            if (opCursor == 0 && kitCursor == 0) {
+            ticks >= extraResumeTick && syncNativeBudget > 0 &&
+            g_bridge.gameSyncEnabled.load(std::memory_order_relaxed)) {
+            if (!inventoriesRefreshed) {
+                inventoriesRefreshed = true;
                 // Inventories to look into, refreshed at the start of every pass
                 inventoryCount = 0;
                 uint64_t rawIds[4] = {0, 0, 0, 0};
@@ -602,9 +616,11 @@ void scriptMain() {
                 };
                 if (!kitHashes.empty() && ped.valid()) {
                     rawIds[0] = vh::invoke<uint64_t>(ID_INVENTORY_GET_ID_FROM_PED, ped);
+                    --syncNativeBudget;
                     addInventory(rawIds[0]);
                     for (uint64_t character = 0; hasCharacterInventory && character <= 2; ++character) {
                         rawIds[character + 1] = vh::invoke<uint64_t>(ID_INVENTORY_GET_CHARACTER_ID, character);
+                        --syncNativeBudget;
                         addInventory(rawIds[character + 1]);
                     }
                     if (!inventoryLogged || rawIds[0] != lastPedInventoryRaw) {
@@ -617,26 +633,35 @@ void scriptMain() {
                     }
                 }
             }
-            int budget = 8;
-            for (; budget > 0 && opCursor < opHashes.size(); --budget, ++opCursor) {
-                if (opReported[opCursor]) continue;
-                uint64_t statId[4] = {kStatGangLocationCleared, opHashes[opCursor], 0, 0};
+            int extraBudget = std::min(syncNativeBudget, 4);
+            while (extraBudget > 0 && opCursor < opHashes.size()) {
+                const size_t idx = opCursor++;
+                if (opReported[idx]) continue;
+                uint64_t statId[4] = {kStatGangLocationCleared, opHashes[idx], 0, 0};
                 uint64_t value = 0;
-                if (vh::invoke<int>(ID_STAT_ID_IS_VALID, reinterpret_cast<uint64_t>(statId)) != 0 &&
-                    vh::invoke<int>(ID_STAT_ID_GET_BOOL, reinterpret_cast<uint64_t>(statId),
-                                    reinterpret_cast<uint64_t>(&value)) != 0 &&
-                    (value & 0xFFFFFFFFull) != 0) {
-                    opReported[opCursor] = true;
-                    g_bridge.pushFound(opHashes[opCursor]);
+                --extraBudget;
+                --syncNativeBudget;
+                if (vh::invoke<int>(ID_STAT_ID_IS_VALID, reinterpret_cast<uint64_t>(statId)) != 0) {
+                    --extraBudget;
+                    --syncNativeBudget;
+                    if (vh::invoke<int>(ID_STAT_ID_GET_BOOL, reinterpret_cast<uint64_t>(statId),
+                                        reinterpret_cast<uint64_t>(&value)) != 0 &&
+                        (value & 0xFFFFFFFFull) != 0) {
+                        opReported[idx] = true;
+                        g_bridge.pushFound(opHashes[idx]);
+                    }
                 }
             }
-            for (; budget > 0 && opCursor >= opHashes.size() && kitCursor < kitHashes.size(); --budget, ++kitCursor) {
-                if (kitReported[kitCursor]) continue;
+            while (extraBudget > 0 && opCursor >= opHashes.size() && kitCursor < kitHashes.size()) {
+                const size_t idx = kitCursor++;
+                if (kitReported[idx]) continue;
                 for (int i = 0; i < inventoryCount; ++i) {
+                    --extraBudget;
+                    --syncNativeBudget;
                     if (vh::invoke<int>(ID_INVENTORY_GET_ITEM_COUNT, static_cast<uint64_t>(inventoryIds[i]),
-                                        static_cast<uint64_t>(kitHashes[kitCursor]), static_cast<uint64_t>(0)) > 0) {
-                        kitReported[kitCursor] = true;
-                        g_bridge.pushFound(kitHashes[kitCursor]);
+                                        static_cast<uint64_t>(kitHashes[idx]), static_cast<uint64_t>(0)) > 0) {
+                        kitReported[idx] = true;
+                        g_bridge.pushFound(kitHashes[idx]);
                         break;
                     }
                 }
@@ -662,6 +687,7 @@ void scriptMain() {
                     }
                 }
                 opCursor = kitCursor = 0;
+                inventoriesRefreshed = false;
                 extraResumeTick = ticks + 300;
             }
         }
@@ -673,12 +699,15 @@ void scriptMain() {
             if (recentPath.size() > 120) recentPath.erase(recentPath.begin());
         }
         if (!statItems.empty() && scanBaselineDone && pedValidTicks > 120 && ticks >= statResumeTick &&
-            g_bridge.gameSyncEnabled.load(std::memory_order_relaxed)) {
-            for (int n = 0; n < 24 && statCursor < statItems.size(); ++n, ++statCursor) {
-                StatItem& item = statItems[statCursor];
+            syncNativeBudget > 0 && g_bridge.gameSyncEnabled.load(std::memory_order_relaxed)) {
+            int statBudget = std::min(syncNativeBudget, 6);
+            while (statBudget > 0 && statCursor < statItems.size()) {
+                StatItem& item = statItems[statCursor++];
                 if (item.reported) continue;
                 uint64_t statId[4];
                 uint64_t value = 0;
+                --statBudget;
+                --syncNativeBudget;
                 lmap::makeStatId(item.stat.base, item.stat.qualifier, item.stat.owner, statId);
                 const bool answered = vh::invoke<int>(item.stat.isBool ? ID_STAT_ID_GET_BOOL : ID_STAT_ID_GET_INT,
                                                       reinterpret_cast<uint64_t>(statId),
