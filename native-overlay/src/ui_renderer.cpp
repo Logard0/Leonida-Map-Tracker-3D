@@ -101,7 +101,6 @@ void UiRenderer::render(ID2D1DeviceContext* dc, OverlayAppState& st, IconAtlasMa
     st.buttons.clear();
     st.visiblePins.clear();
     st.trackerRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
-    st.minimapRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
 
     dc->BeginDraw();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -151,54 +150,6 @@ void UiRenderer::render(ID2D1DeviceContext* dc, OverlayAppState& st, IconAtlasMa
         if (st.menuOpen) {
             m_minimapCacheValid = false;  // force fresh minimap query when menu closes after filter/setting edits
             renderControlMenu(dc, st, icons, tel);
-
-            // Calibration frame for dragging & resizing the PNG minimap overlay to match the game HUD
-            if (st.cfg.minimapOverlay) {
-                const float mmL = st.cfg.minimapRectX * st.viewW;
-                const float mmT = st.cfg.minimapRectY * st.viewH;
-                const float mmW = st.cfg.minimapRectW * st.viewW;
-                const float mmH = st.cfg.minimapRectH * st.viewH;
-                st.minimapRect = D2D1::RectF(mmL, mmT, mmL + mmW, mmT + mmH);
-
-                const D2D1_RECT_F handleR = D2D1::RectF(
-                    st.minimapRect.right - 16.0f, st.minimapRect.bottom - 16.0f,
-                    st.minimapRect.right, st.minimapRect.bottom
-                );
-                const bool outsideMenu = !ptIn(st.menuRect, st.mouseX, st.mouseY);
-                const bool hoverHandle = outsideMenu && ptIn(handleR, st.mouseX, st.mouseY);
-                const bool hoverBox = outsideMenu && ptIn(st.minimapRect, st.mouseX, st.mouseY);
-
-                m_brush->SetColor(rgba(0x38E8FF, hoverBox ? 0.14f : 0.08f));
-                dc->FillRectangle(st.minimapRect, m_brush.Get());
-                m_brush->SetColor(rgba(hoverBox ? 0x7CF4FF : 0x38E8FF, hoverBox ? 0.95f : 0.80f));
-                dc->DrawRectangle(st.minimapRect, m_brush.Get(), hoverBox ? 2.0f : 1.5f);
-
-                // Subtle center crosshair to align with the player arrow on the in-game radar
-                const float mcx = mmL + mmW * 0.5f;
-                const float mcy = mmT + mmH * 0.5f;
-                m_brush->SetColor(rgba(0x38E8FF, 0.55f));
-                dc->DrawLine(D2D1::Point2F(mcx - 6.0f, mcy), D2D1::Point2F(mcx + 6.0f, mcy), m_brush.Get(), 1.0f);
-                dc->DrawLine(D2D1::Point2F(mcx, mcy - 6.0f), D2D1::Point2F(mcx, mcy + 6.0f), m_brush.Get(), 1.0f);
-
-                // Bottom-right 16x16 resize handle
-                m_brush->SetColor(rgba(hoverHandle ? 0xFF4DA6 : 0x38E8FF, hoverHandle ? 0.90f : 0.45f));
-                dc->FillRectangle(handleR, m_brush.Get());
-                m_brush->SetColor(rgba(0xFFFFFF, 0.92f));
-                dc->DrawLine(D2D1::Point2F(handleR.left + 4.0f, handleR.bottom - 3.0f),
-                             D2D1::Point2F(handleR.right - 3.0f, handleR.top + 4.0f), m_brush.Get(), 1.2f);
-                dc->DrawLine(D2D1::Point2F(handleR.left + 9.0f, handleR.bottom - 3.0f),
-                             D2D1::Point2F(handleR.right - 3.0f, handleR.top + 9.0f), m_brush.Get(), 1.2f);
-
-                // Short label strip along top edge of calibration frame
-                const D2D1_RECT_F lblR = D2D1::RectF(mmL + 2.0f, mmT + 2.0f, std::max(mmL + 2.0f, mmL + mmW - 2.0f),
-                                                     std::min(mmT + 20.0f, mmT + mmH - 2.0f));
-                m_brush->SetColor(rgba(0x0B101C, 0.78f));
-                dc->FillRectangle(lblR, m_brush.Get());
-                std::wstring mmLbl = tr(st, "ui.minimap_png_overlay");
-                m_brush->SetColor(rgba(0x38E8FF, 0.96f));
-                dc->DrawText(mmLbl.c_str(), static_cast<UINT32>(mmLbl.size()), m_fontSmallCenter.Get(),
-                             lblR, m_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
         }
 
         // 4. Transient toast feedback
