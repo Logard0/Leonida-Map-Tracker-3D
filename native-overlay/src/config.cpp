@@ -48,6 +48,12 @@ UINT Config::parseKeyName(const std::string& name, UINT fallback) {
     if (u == "PGDN" || u == "PAGEDOWN") return VK_NEXT;
     if (u == "TAB") return VK_TAB;
     if (u == "DELETE" || u == "DEL") return VK_DELETE;
+    if (u == "INSERT" || u == "INS") return VK_INSERT;
+    if (u == "[" || u == "OEM_4" || u == "LBRACKET") return VK_OEM_4;
+    if (u == "]" || u == "OEM_6" || u == "RBRACKET") return VK_OEM_6;
+    if (u.size() == 7 && u.rfind("NUMPAD", 0) == 0 && u[6] >= '0' && u[6] <= '9') {
+        return static_cast<UINT>(VK_NUMPAD0 + (u[6] - '0'));
+    }
     if (u.rfind("0X", 0) == 0) {
         return static_cast<UINT>(std::strtoul(u.c_str() + 2, nullptr, 16));
     }
@@ -59,6 +65,9 @@ void Config::parseKeys() {
     overlayToggleKey = parseKeyName(overlayToggleKeyName, 'O');
     quickCollectKey  = parseKeyName(quickCollectKeyName, 'C');
     quickTeleportKey = parseKeyName(quickTeleportKeyName, 'G');
+    quickSourceKey   = parseKeyName(quickSourceKeyName, VK_TAB);
+    syncMinusKey     = parseKeyName(syncMinusKeyName, VK_OEM_4);
+    syncPlusKey      = parseKeyName(syncPlusKeyName, VK_OEM_6);
 }
 
 std::string Config::normalizeLanguage(const std::string& value) {
@@ -98,6 +107,9 @@ bool Config::load(const std::filesystem::path& iniPath) {
         else if (k == "overlay_toggle_key") overlayToggleKeyName = v;
         else if (k == "quick_collect_key") quickCollectKeyName = v;
         else if (k == "quick_teleport_key") quickTeleportKeyName = v;
+        else if (k == "quick_source_key") quickSourceKeyName = v;
+        else if (k == "sync_minus_key") syncMinusKeyName = v;
+        else if (k == "sync_plus_key") syncPlusKeyName = v;
         else if (k == "ui_language" || k == "language") {
             uiLanguage = normalizeLanguage(v);
         } else if (k == "source") {
@@ -197,13 +209,16 @@ bool Config::save(const std::filesystem::path& iniPath) const {
                        : (source == MapSource::Both ? "both" : "gamersky");
 
     f << "# LeonidaNativeMap configuration (Native World Map Overlay - Keyboard & Mouse)\n";
-    f << "# Hotkeys: A-Z, 0-9, F1-F12, Home, End, PageUp, PageDown, Tab, or none\n";
-    f << "# Live motion-sync tuning on native map: '[' (-5ms) and ']' (+5ms)\n\n";
+    f << "# Hotkeys: A-Z, 0-9, F1-F12, Insert, Delete, Home, End, PageUp, PageDown, Tab, Numpad0-Numpad9, [, ], 0xNN, or none\n";
+    f << "# Live motion-sync tuning on native map defaults to '[' (-5ms) and ']' (+5ms)\n\n";
     f << "[keys]\n";
     f << "menu_key=" << menuKeyName << "\n";
     f << "overlay_toggle_key=" << overlayToggleKeyName << "\n";
     f << "quick_collect_key=" << quickCollectKeyName << "\n";
-    f << "quick_teleport_key=" << quickTeleportKeyName << "\n\n";
+    f << "quick_teleport_key=" << quickTeleportKeyName << "\n";
+    f << "quick_source_key=" << quickSourceKeyName << "\n";
+    f << "sync_minus_key=" << syncMinusKeyName << "\n";
+    f << "sync_plus_key=" << syncPlusKeyName << "\n\n";
 
     f << "[overlay]\n";
     f << "ui_language=" << (uiLanguage.empty() ? "en" : uiLanguage) << "\n";

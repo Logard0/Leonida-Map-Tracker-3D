@@ -17,14 +17,20 @@ enum class MapSource : int {
 
 struct Config {
     // Keyboard-only hotkeys (no gamepad bindings)
-    UINT menuKey          = 'N';     // Open/close Control Menu
-    UINT overlayToggleKey = 'O';     // Show/hide markers on native game map
-    UINT quickCollectKey  = 'C';     // Toggle collected on hovered marker (on native map)
-    UINT quickTeleportKey = 'G';     // Teleport to hovered marker (on native map)
+    UINT menuKey          = 'N';       // Open/close Control Menu
+    UINT overlayToggleKey = 'O';       // Show/hide markers on native game map
+    UINT quickCollectKey  = 'C';       // Toggle collected on hovered marker (on native map)
+    UINT quickTeleportKey = 'G';       // Teleport to hovered marker (on native map)
+    UINT quickSourceKey   = VK_TAB;    // Cycle marker source (Gamersky / MapGenie / Both)
+    UINT syncMinusKey     = VK_OEM_4;  // Decrease motion sync delay (-5ms)
+    UINT syncPlusKey      = VK_OEM_6;  // Increase motion sync delay (+5ms)
     std::string menuKeyName          = "N";
     std::string overlayToggleKeyName = "O";
     std::string quickCollectKeyName  = "C";
     std::string quickTeleportKeyName = "G";
+    std::string quickSourceKeyName   = "Tab";
+    std::string syncMinusKeyName     = "[";
+    std::string syncPlusKeyName      = "]";
 
     // Overlay display & motion-sync settings
     // Code of a data/lang/<code>.txt file ("en", "fr", "zh", "pt-BR"…); empty until chosen

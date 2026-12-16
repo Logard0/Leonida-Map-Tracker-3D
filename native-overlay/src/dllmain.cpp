@@ -33,23 +33,27 @@ std::filesystem::path resolvePluginDataDir(HMODULE mod) {
 void onViceHookKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExtended*/,
                    BOOL /*isWithAlt*/, BOOL wasDownBefore, BOOL isUpNow) {
     if (isUpNow || wasDownBefore) return;
-    if (g_bridge.typingText.load(std::memory_order_acquire)) return;
+    // When the overlay menu is open or accepting text input, OverlayWindow's WndProc owns
+    // keyboard input; skip ViceHook hotkeys here to avoid double-triggering on the same press.
+    if (g_bridge.menuOpen.load(std::memory_order_relaxed) ||
+        g_bridge.typingText.load(std::memory_order_acquire)) {
+        return;
+    }
     const auto& cfg = g_overlay.config();
     if (cfg.menuKey != 0 && key == cfg.menuKey) {
         g_bridge.toggleMenuRequested.store(true, std::memory_order_release);
     } else if (cfg.overlayToggleKey != 0 && key == cfg.overlayToggleKey) {
         g_bridge.toggleOverlayRequested.store(true, std::memory_order_release);
-    } else if (g_bridge.nativeMapOpen.load(std::memory_order_relaxed) &&
-               !g_bridge.menuOpen.load(std::memory_order_relaxed)) {
+    } else if (g_bridge.nativeMapOpen.load(std::memory_order_relaxed)) {
         if (cfg.quickCollectKey != 0 && key == cfg.quickCollectKey) {
             g_bridge.quickCollectRequested.store(true, std::memory_order_release);
         } else if (cfg.quickTeleportKey != 0 && key == cfg.quickTeleportKey) {
             g_bridge.quickTeleportRequested.store(true, std::memory_order_release);
-        } else if (key == VK_TAB) {
+        } else if (cfg.quickSourceKey != 0 && key == cfg.quickSourceKey) {
             g_bridge.quickSourceRequested.store(true, std::memory_order_release);
-        } else if (key == VK_OEM_4) {
+        } else if (cfg.syncMinusKey != 0 && key == cfg.syncMinusKey) {
             g_bridge.syncDelayNudge.fetch_sub(1, std::memory_order_relaxed);
-        } else if (key == VK_OEM_6) {
+        } else if (cfg.syncPlusKey != 0 && key == cfg.syncPlusKey) {
             g_bridge.syncDelayNudge.fetch_add(1, std::memory_order_relaxed);
         }
     }

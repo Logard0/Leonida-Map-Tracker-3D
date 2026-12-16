@@ -57,12 +57,14 @@ private:
     bool m_prevOverlayKey = false;
     bool m_prevCollectKey = false;
     bool m_prevTeleportKey = false;
+    bool m_prevSourceKey = false;
     bool m_prevSyncMinusKey = false;
     bool m_prevSyncPlusKey = false;
     double m_vhDebounceMenu = 0.0;
     double m_vhDebounceOverlay = 0.0;
     double m_vhDebounceCollect = 0.0;
     double m_vhDebounceTeleport = 0.0;
+    double m_vhDebounceSource = 0.0;
     double m_vhDebounceSync = 0.0;
 };
 

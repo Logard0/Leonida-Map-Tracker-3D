@@ -819,6 +819,12 @@ LRESULT OverlayWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
+        case WM_NCHITTEST:
+            // Guarantee click-through when the Control Menu is closed even if hit-test reaches us.
+            if (!m_state.menuOpen) {
+                return HTTRANSPARENT;
+            }
+            break;
         case WM_SETCURSOR:
             if (m_state.menuOpen) {
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -856,9 +862,17 @@ LRESULT OverlayWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 m_input.onMouseWheel(m_state, pxToDip(pt.x), pxToDip(pt.y), GET_WHEEL_DELTA_WPARAM(wParam));
                 return 0;
             }
+            // Fallback forward to the game window if a wheel event reaches the overlay while click-through.
+            if (m_gameHwnd && IsWindow(m_gameHwnd)) {
+                PostMessageW(m_gameHwnd, WM_MOUSEWHEEL, wParam, lParam);
+                return 0;
+            }
             break;
         case WM_KEYDOWN:
             if (m_state.menuOpen && m_bridge) {
+                // Ignore OS key auto-repeats for hotkeys, but preserve them while typing text (e.g. Backspace).
+                const bool isRepeat = (lParam & (1 << 30)) != 0;
+                if (isRepeat && !m_state.typingText()) return 0;
                 m_input.onKeyDown(m_state, *m_bridge, m_bridge->readTelemetry(), wParam);
                 return 0;
             }

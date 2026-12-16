@@ -52,6 +52,17 @@ int main(int argc, char** argv) {
     CHECK(cfg.overlayToggleKey == 'O');
     CHECK(cfg.quickCollectKey == 'C');
     CHECK(cfg.quickTeleportKey == 'G');
+    CHECK(cfg.quickSourceKey == VK_TAB);
+    CHECK(cfg.syncMinusKey == VK_OEM_4 && cfg.syncPlusKey == VK_OEM_6);
+    CHECK(lmap::Config::parseKeyName("Insert", 0) == VK_INSERT);
+    CHECK(lmap::Config::parseKeyName("INS", 0) == VK_INSERT);
+    CHECK(lmap::Config::parseKeyName("Numpad0", 0) == VK_NUMPAD0);
+    CHECK(lmap::Config::parseKeyName("NUMPAD9", 0) == VK_NUMPAD9);
+    CHECK(lmap::Config::parseKeyName("[", 0) == VK_OEM_4);
+    CHECK(lmap::Config::parseKeyName("]", 0) == VK_OEM_6);
+    CHECK(lmap::Config::parseKeyName("OEM_4", 0) == VK_OEM_4);
+    CHECK(lmap::Config::parseKeyName("OEM_6", 0) == VK_OEM_6);
+    CHECK(lmap::Config::parseKeyName("none", 'X') == 0);
     CHECK(cfg.syncDelayMs == 40);
     CHECK(cfg.minimapOverlay && cfg.minimapMaxIcons == 10 && cfg.minimapBlips == 0);
     cfg.syncDelayMs = 55;

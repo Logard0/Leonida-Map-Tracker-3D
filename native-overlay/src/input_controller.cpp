@@ -415,6 +415,7 @@ void InputController::updateFrame(OverlayAppState& st, SharedBridge& bridge, con
     if (m_vhDebounceOverlay > 0.0) m_vhDebounceOverlay = std::max(0.0, m_vhDebounceOverlay - dt);
     if (m_vhDebounceCollect > 0.0) m_vhDebounceCollect = std::max(0.0, m_vhDebounceCollect - dt);
     if (m_vhDebounceTeleport > 0.0) m_vhDebounceTeleport = std::max(0.0, m_vhDebounceTeleport - dt);
+    if (m_vhDebounceSource > 0.0) m_vhDebounceSource = std::max(0.0, m_vhDebounceSource - dt);
     if (m_vhDebounceSync > 0.0) m_vhDebounceSync = std::max(0.0, m_vhDebounceSync - dt);
 
     // 1. Handle keyboard requests queued from ViceHook keyboard handler
@@ -434,7 +435,9 @@ void InputController::updateFrame(OverlayAppState& st, SharedBridge& bridge, con
         m_vhDebounceTeleport = 0.15;
         performQuickTeleport(st, bridge);
     }
-    if (bridge.quickSourceRequested.exchange(false) && st.nativeMap.active && !st.menuOpen) {
+    if (bridge.quickSourceRequested.exchange(false) && st.cfg.quickSourceKey != 0 &&
+        st.nativeMap.active && !st.menuOpen) {
+        m_vhDebounceSource = 0.15;
         int next = (static_cast<int>(st.cfg.source) + 1) % 3;
         executeButton(st, bridge, tel, BTN_SRC_GAMERSKY + next);
     }
@@ -511,14 +514,18 @@ void InputController::updateFrame(OverlayAppState& st, SharedBridge& bridge, con
         if (st.nativeMap.active && keyEdge(st.cfg.quickTeleportKey, m_prevTeleportKey) && m_vhDebounceTeleport <= 0.0) {
             performQuickTeleport(st, bridge);
         }
-        if (st.nativeMap.active && keyEdge(VK_OEM_4, m_prevSyncMinusKey) && m_vhDebounceSync <= 0.0) {
+        if (st.nativeMap.active && keyEdge(st.cfg.quickSourceKey, m_prevSourceKey) && m_vhDebounceSource <= 0.0) {
+            int next = (static_cast<int>(st.cfg.source) + 1) % 3;
+            executeButton(st, bridge, tel, BTN_SRC_GAMERSKY + next);
+        }
+        if (st.nativeMap.active && keyEdge(st.cfg.syncMinusKey, m_prevSyncMinusKey) && m_vhDebounceSync <= 0.0) {
             nudgeSyncDelay(st, -1);
         }
-        if (st.nativeMap.active && keyEdge(VK_OEM_6, m_prevSyncPlusKey) && m_vhDebounceSync <= 0.0) {
+        if (st.nativeMap.active && keyEdge(st.cfg.syncPlusKey, m_prevSyncPlusKey) && m_vhDebounceSync <= 0.0) {
             nudgeSyncDelay(st, +1);
         }
     } else {
-        m_prevMenuKey = m_prevOverlayKey = m_prevCollectKey = m_prevTeleportKey = false;
+        m_prevMenuKey = m_prevOverlayKey = m_prevCollectKey = m_prevTeleportKey = m_prevSourceKey = false;
         m_prevSyncMinusKey = m_prevSyncPlusKey = false;
     }
 }
@@ -747,19 +754,19 @@ void InputController::onKeyDown(OverlayAppState& st, SharedBridge& bridge, const
         executeButton(st, bridge, tel, SET_OVERLAY_ENABLED);
         return;
     }
-    if (vk == VK_TAB) {
+    if (st.cfg.quickSourceKey != 0 && vk == st.cfg.quickSourceKey) {
         int next = (static_cast<int>(st.cfg.source) + 1) % 3;
         executeButton(st, bridge, tel, BTN_SRC_GAMERSKY + next);
     } else if (vk == VK_OEM_2 || (vk == 'F' && (GetKeyState(VK_CONTROL) & 0x8000))) {
         st.activeTab = MenuTab::Search;
         st.searchFocused = true;
-    } else if (vk == VK_OEM_4) {
+    } else if (st.cfg.syncMinusKey != 0 && vk == st.cfg.syncMinusKey) {
         nudgeSyncDelay(st, -1);
-    } else if (vk == VK_OEM_6) {
+    } else if (st.cfg.syncPlusKey != 0 && vk == st.cfg.syncPlusKey) {
         nudgeSyncDelay(st, +1);
-    } else if (vk == 'C' && st.activeDetailMarker().valid()) {
+    } else if (st.cfg.quickCollectKey != 0 && vk == st.cfg.quickCollectKey && st.activeDetailMarker().valid()) {
         performQuickCollect(st);
-    } else if (vk == 'G' && st.activeDetailMarker().valid()) {
+    } else if (st.cfg.quickTeleportKey != 0 && vk == st.cfg.quickTeleportKey && st.activeDetailMarker().valid()) {
         performQuickTeleport(st, bridge);
     } else if (vk == 'H') {
         executeButton(st, bridge, tel, BTN_HIDE_COLLECTED);
