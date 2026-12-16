@@ -78,6 +78,7 @@ std::string Config::normalizeLanguage(const std::string& value) {
     std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (l == "en" || l == "english") return "en";
     if (l == "fr" || l == "french") return "fr";
+    if (l == "ru" || l == "russian") return "ru";
     if (l == "zh" || l == "cn" || l == "chinese") return "zh";
     return v;
 }

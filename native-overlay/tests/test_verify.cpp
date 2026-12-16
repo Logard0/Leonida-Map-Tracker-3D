@@ -1348,7 +1348,7 @@ int main(int argc, char** argv) {
     bool foundSyncMinus = false, foundSyncPlus = false, foundLangBtn = false;
     bool foundMinimapBlips = false, foundMinimapOverlay = false;
     bool foundMinimapMaxMinus = false, foundMinimapMaxPlus = false;
-    for (const char* lang : {"zh", "en", "fr", "es"}) {  // es: no file, English shown
+    for (const char* lang : {"zh", "en", "fr", "ru", "es"}) {  // es: no file, English shown
         st.cfg.uiLanguage = lang;
         st.texts.load(assetsDir / "data" / "lang", lang);
         for (int t = 0; t < 3; ++t) {
