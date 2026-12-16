@@ -35,6 +35,7 @@ constexpr uintptr_t kVpCtxGrcViewportOffset  = 0x1A4E0ull;
 constexpr uintptr_t kGrcVpSizeOffset         = 0x404ull;  // fallback RT width/height inside grcViewport
 constexpr uintptr_t kVpCtxValidFlagOffset    = 0x1ABF4ull;
 constexpr uintptr_t kVpCtxZScaleOffset       = 0x19A90ull;  // Z scale factor the game applies to every blip Z before projecting
+constexpr uintptr_t kVpCtxScissorActiveOffset = 0x19AADull; // uint8_t: non-zero when grcViewport+0x940 GPU scissor sub-rect is active
 constexpr uintptr_t kGrcVpCamZOffset         = 0x738ull;  // grcViewport+0x738: camera centre Z (already scaled)
 constexpr uintptr_t kGrcVpAnchorOffset       = 0x748ull;  // grcViewport+0x748: vertical player anchor on radar
 constexpr uintptr_t kGrcVpOrthoOffset        = 0x750ull;  // grcViewport+0x750: orthographic mode flag
@@ -105,6 +106,7 @@ struct RawMinimapVp {
     float zScale;    // vpCtx+0x19A90: factor the game applies to every blip Z before projecting
     float anchor;    // grcViewport+0x748: vertical anchor of the player on the radar
     uint8_t isOrtho; // grcViewport+0x750
+    uint8_t scissorActive; // vpCtx+0x19AAD
     float cropRect[4];  // grcViewport+0x940: {left, bottom, right, top}
     float m00[16];
     float m40[16];
@@ -211,6 +213,7 @@ bool readMinimapVpCtxSeh(uintptr_t base, uint64_t vpCtx, RawMinimapVp* out) {
         out->zScale  = *reinterpret_cast<const float*>(vpCtx + kVpCtxZScaleOffset);
         out->anchor  = *reinterpret_cast<const float*>(vp + kGrcVpAnchorOffset);
         out->isOrtho = *reinterpret_cast<const uint8_t*>(vp + kGrcVpOrthoOffset);
+        out->scissorActive = *reinterpret_cast<const uint8_t*>(vpCtx + kVpCtxScissorActiveOffset);
         std::memcpy(out->cropRect, reinterpret_cast<const void*>(vp + kGrcVpCropRectOffset), 16);
         std::memcpy(out->m00,  b00,  64);
         std::memcpy(out->m40,  b40,  64);
@@ -750,6 +753,9 @@ bool NativeMapCamReader::pollMinimapRaw(double playerWx, double playerWy, double
     constexpr uint32_t kPauseMapId = 0x0D90A8D1u;  // joaat("pausemap")
     MinimapSnapshot best{};
     bool bestRawCropValid = false;
+    float bestRawCrop[4] = {};
+    uint8_t bestScissorActive = 0;
+    float bestProjAspect = 0.0f;
     int bestScore = -1;
 
     for (int i = 0; i < candCount; ++i) {
@@ -775,14 +781,16 @@ bool NativeMapCamReader::pollMinimapRaw(double playerWx, double playerWy, double
         cand.isOrtho = raw.isOrtho != 0;
         cand.fullComposite = computeFullComposite(m00, m40, m80, m200);
 
-        // The radar render target is a fixed 994x624 texture drawn into the HUD minimap frame,
-        // with the visible sub-rect bounds {left, bottom, right, top} at grcViewport+0x940.
+        // The radar render target is a fixed 994x624 texture drawn into the HUD minimap frame.
+        // Only apply grcViewport+0x940 sub-rect crop when the GPU scissor flag (vpCtx+0x19AAD) is active;
+        // otherwise divide directly by full (vpW, vpH) matching the game's WorldToNorm / blip projection.
         const bool isMinimapRt = std::fabs(cand.vpW - 994.0f) < 2.0f && std::fabs(cand.vpH - 624.0f) < 2.0f;
         const float cropL = raw.cropRect[0];
         const float cropB = raw.cropRect[1];
         const float cropR = raw.cropRect[2];
         const float cropT = raw.cropRect[3];
         const bool rawCropValid =
+            (raw.scissorActive != 0) &&
             std::isfinite(cropL) && std::isfinite(cropB) &&
             std::isfinite(cropR) && std::isfinite(cropT) &&
             cropR > cropL + 1.0f && cropB > cropT + 1.0f &&
@@ -794,12 +802,6 @@ bool NativeMapCamReader::pollMinimapRaw(double playerWx, double playerWy, double
             cand.cropY = cropT;
             cand.cropW = cropR - cropL;
             cand.cropH = cropB - cropT;
-        } else if (isMinimapRt) {
-            cand.hasCrop = true;
-            cand.cropX = 0.0f;
-            cand.cropY = 0.0f;
-            cand.cropW = cand.vpW;
-            cand.cropH = cand.vpW / 1.8036f;
         }
 
         float nx = 0.0f, ny = 0.0f;
@@ -818,6 +820,9 @@ bool NativeMapCamReader::pollMinimapRaw(double playerWx, double playerWy, double
         if (score > bestScore) {
             best = cand;
             bestRawCropValid = rawCropValid;
+            std::memcpy(bestRawCrop, raw.cropRect, sizeof(bestRawCrop));
+            bestScissorActive = raw.scissorActive;
+            bestProjAspect = (std::fabs(m80.c[0][0]) > 1e-6f) ? std::fabs(m80.c[1][1] / m80.c[0][0]) : 0.0f;
             bestScore = score;
         }
     }
@@ -828,10 +833,13 @@ bool NativeMapCamReader::pollMinimapRaw(double playerWx, double playerWy, double
     if (!m_loggedFirstMinimap) {
         m_loggedFirstMinimap = true;
         vh::log("MinimapCam: vpCtx=0x%llX id=0x%08X vp=%.0fx%.0f crop=(%.1f,%.1f %.1fx%.1f raw=%d) "
+                "rawCrop=(%.1f,%.1f,%.1f,%.1f) scissor=%d projAspect=%.4f "
                 "player=(%.1f,%.1f,%.1f) zScale=%.4f zPlane=%.2f anchor=%.3f ortho=%d "
                 "playerProj=(%.3f,%.3f) mode=%s",
                 static_cast<unsigned long long>(out.vpCtxPtr), out.vpId, out.vpW, out.vpH,
                 out.cropX, out.cropY, out.cropW, out.cropH, bestRawCropValid ? 1 : 0,
+                bestRawCrop[0], bestRawCrop[1], bestRawCrop[2], bestRawCrop[3],
+                static_cast<int>(bestScissorActive), bestProjAspect,
                 playerWx, playerWy, playerWz, out.zScale, out.zPlane, out.anchor, out.isOrtho ? 1 : 0,
                 out.playerNx, out.playerNy, out.screenSpace ? "screenSpace" : "minimapRT");
     }
