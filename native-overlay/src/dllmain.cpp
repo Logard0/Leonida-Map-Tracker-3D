@@ -55,8 +55,56 @@ void onViceHookKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExte
     }
 }
 
-void executeSafeTeleport(const lmap::TeleportRequest& req) {
+// Verified GTA VI build 1794606036 native IDs (from ViceHook SDK)
+constexpr uint64_t kIdSetEntityInvincible = 0x3BD903475A3C78C9ull;  // (Entity, BOOL)
+constexpr uint64_t kIdSetEntityVelocity   = 0x91692E90E3664484ull;  // (Entity, Vector3)
+
+struct ActiveTeleport {
+    bool active = false;
+    lmap::TeleportRequest req{};
+    vh::Entity target{};
+    vh::Ped ped{};
+    float x = 0.0f;
+    float y = 0.0f;
+    float holdZ = 150.0f;
+    float fallbackZ = 12.0f;
+    int ticksElapsed = 0;
+    int collisionLoadedTicks = 0;
+    ULONGLONG startMs = 0;
+    ULONGLONG collisionReadyMs = 0;
+    bool frozen = false;
+    bool invinciblePed = false;
+    bool invincibleTarget = false;
+};
+
+void restoreTeleportProtection(ActiveTeleport& tp, bool hasSetInvincible) {
     using namespace vh::natives;
+    if (tp.target.valid() && doesEntityExist(tp.target)) {
+        if (tp.frozen) {
+            freezeEntityPosition(tp.target, FALSE);
+        }
+        if (tp.invincibleTarget && hasSetInvincible) {
+            vh::invoke<void>(kIdSetEntityInvincible, tp.target, static_cast<BOOL>(FALSE));
+        }
+    }
+    if (tp.invinciblePed && hasSetInvincible && tp.ped.valid() && doesEntityExist(tp.ped)) {
+        vh::invoke<void>(kIdSetEntityInvincible, tp.ped, static_cast<BOOL>(FALSE));
+    }
+    tp.frozen = false;
+    tp.invinciblePed = false;
+    tp.invincibleTarget = false;
+    tp.active = false;
+}
+
+void startSafeTeleport(ActiveTeleport& tp, const lmap::TeleportRequest& req,
+                       bool hasSetInvincible, bool hasSetVelocity) {
+    using namespace vh::natives;
+
+    // If a previous teleport was still in flight, cleanly restore its protection first.
+    if (tp.active) {
+        restoreTeleportProtection(tp, hasSetInvincible);
+    }
+
     vh::Ped ped = playerPedId();
     if (!ped.valid() || !doesEntityExist(ped)) {
         vh::notify(req.notReadyText.c_str());
@@ -71,42 +119,125 @@ void executeSafeTeleport(const lmap::TeleportRequest& req) {
         }
     }
 
-    float x = static_cast<float>(req.wx);
-    float y = static_cast<float>(req.wy);
+    // Clamp fallback Z near the player's pre-teleport height (2..18m, default 12m) so a
+    // ground-probe timeout never drops the entity from high altitude or deep underground.
+    float fallbackZ = 12.0f;
+    vh::Vector3 origPos = getEntityCoords(target, FALSE);
+    if (std::isfinite(origPos.z) && origPos.z > -5.0f && origPos.z < 25.0f) {
+        fallbackZ = std::clamp(origPos.z, 2.0f, 18.0f);
+    }
 
-    vh::Vector3 holdPos{x, y, 45.0f, 0.0f};
+    const float x = static_cast<float>(req.wx);
+    const float y = static_cast<float>(req.wy);
+    // Hold at 150m while streaming destination collision: 800m is too high to trigger ground
+    // collision streaming in GTA VI, whereas 150m clears terrain/rooftops and streams reliably.
+    constexpr float kHoldZ = 150.0f;
+    const vh::Vector3 holdPos{x, y, kHoldZ, 0.0f};
+    const vh::Vector3 zeroVel{0.0f, 0.0f, 0.0f, 0.0f};
+
+    tp = ActiveTeleport{};
+    tp.active = true;
+    tp.req = req;
+    tp.target = target;
+    tp.ped = ped;
+    tp.x = x;
+    tp.y = y;
+    tp.holdZ = kHoldZ;
+    tp.fallbackZ = fallbackZ;
+    tp.startMs = GetTickCount64();
+
     freezeEntityPosition(target, TRUE);
+    tp.frozen = true;
+    if (hasSetInvincible) {
+        vh::invoke<void>(kIdSetEntityInvincible, ped, static_cast<BOOL>(TRUE));
+        tp.invinciblePed = true;
+        if (target != ped) {
+            vh::invoke<void>(kIdSetEntityInvincible, target, static_cast<BOOL>(TRUE));
+            tp.invincibleTarget = true;
+        }
+    }
+    if (hasSetVelocity) {
+        vh::invoke<void>(kIdSetEntityVelocity, target, zeroVel);
+    }
     requestCollisionAtCoord(holdPos);
     setEntityCoordsNoOffset(target, holdPos, FALSE, FALSE, FALSE, 0.0f);
+}
+
+void tickSafeTeleport(ActiveTeleport& tp, bool hasSetInvincible, bool hasSetVelocity, bool hasGroundZ) {
+    using namespace vh::natives;
+    if (!tp.active) return;
+
+    if (!tp.target.valid() || !doesEntityExist(tp.target)) {
+        restoreTeleportProtection(tp, hasSetInvincible);
+        return;
+    }
+
+    ++tp.ticksElapsed;
+    const ULONGLONG nowMs = GetTickCount64();
+    const vh::Vector3 holdPos{tp.x, tp.y, tp.holdZ, 0.0f};
+    const vh::Vector3 zeroVel{0.0f, 0.0f, 0.0f, 0.0f};
+
+    requestCollisionAtCoord(holdPos);
+    setEntityCoordsNoOffset(tp.target, holdPos, FALSE, FALSE, FALSE, 0.0f);
+    if (hasSetVelocity) {
+        vh::invoke<void>(kIdSetEntityVelocity, tp.target, zeroVel);
+    }
 
     float groundZ = 0.0f;
     bool foundGround = false;
-    DWORD startTick = GetTickCount();
-    const float probeHeights[] = {600.0f, 350.0f, 180.0f, 90.0f, 45.0f, 20.0f, 5.0f};
 
-    for (int frame = 0; frame < 95 && !g_bridge.shutdownRequested.load(); ++frame) {
-        vh::wait(0);
-        requestCollisionAtCoord(holdPos);
-        for (float hz : probeHeights) {
-            float gz = 0.0f;
-            vh::Vector3 normal{};
-            vh::Vector3 probe{x, y, hz, 0.0f};
-            if (getGroundZAndNormal(probe, &gz, &normal) && std::isfinite(gz) && gz > -20.0f && gz < 1200.0f) {
-                groundZ = gz;
-                foundGround = true;
-                break;
+    // Gate GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD (0x9CE61954D5D63565) behind >= 3 ticks after
+    // moving plus 2 consecutive HAS_COLLISION_LOADED_AROUND_ENTITY ticks: calling it while
+    // collision is unloaded (or reading a stale true flag right after teleport) faults with
+    // 0xC0000005 under larp, which causes ViceHook to disable the native after 3 faults.
+    if (hasGroundZ && tp.ticksElapsed >= 3 && hasCollisionLoadedAroundEntity(tp.target) != FALSE) {
+        if (tp.collisionLoadedTicks == 0) {
+            tp.collisionReadyMs = nowMs;
+        }
+        ++tp.collisionLoadedTicks;
+
+        if (tp.collisionLoadedTicks >= 2) {
+            static constexpr float kProbeHeights[] = {1000.0f, 250.0f, 150.0f, 80.0f, 40.0f, 15.0f};
+            for (float hz : kProbeHeights) {
+                float gz = 0.0f;
+                vh::Vector3 normal{};
+                const vh::Vector3 probe{tp.x, tp.y, hz, 0.0f};
+                if (getGroundZAndNormal(probe, &gz, &normal) != FALSE &&
+                    std::isfinite(gz) && gz > -50.0f && gz < 500.0f) {
+                    groundZ = gz;
+                    foundGround = true;
+                    break;
+                }
             }
         }
-        if (foundGround && (hasCollisionLoadedAroundEntity(target) || frame >= 18)) break;
-        if (GetTickCount() - startTick > 2200) break;
     }
 
-    float finalZ = foundGround ? (groundZ + 1.2f) : 45.0f;
-    vh::Vector3 finalPos{x, y, finalZ, 0.0f};
-    setEntityCoordsNoOffset(target, finalPos, FALSE, FALSE, FALSE, 0.0f);
-    freezeEntityPosition(target, FALSE);
+    const bool mapOpen = g_bridge.nativeMapOpen.load(std::memory_order_relaxed);
+    const ULONGLONG streamTimeoutMs = mapOpen ? 15000ull : 8000ull;
+    const bool probeTimedOut = (tp.collisionLoadedTicks > 0) && (nowMs - tp.collisionReadyMs >= 2000ull);
+    const bool streamTimedOut = (nowMs - tp.startMs >= streamTimeoutMs);
 
-    vh::notify(lmap::formatTeleportDone(req.doneFormat, req.label, x, y, finalZ).c_str());
+    if (!foundGround && !probeTimedOut && !streamTimedOut) {
+        return;
+    }
+
+    const float finalZ = foundGround ? (groundZ + 1.0f) : tp.fallbackZ;
+    const vh::Vector3 finalPos{tp.x, tp.y, finalZ, 0.0f};
+    setEntityCoordsNoOffset(tp.target, finalPos, FALSE, FALSE, FALSE, 0.0f);
+    if (hasSetVelocity) {
+        vh::invoke<void>(kIdSetEntityVelocity, tp.target, zeroVel);
+    }
+
+    const lmap::TeleportRequest doneReq = tp.req;
+    const float doneX = tp.x;
+    const float doneY = tp.y;
+    restoreTeleportProtection(tp, hasSetInvincible);
+
+    if (!foundGround) {
+        vh::log("Teleport ground Z fallback (Z=%.1f, ticks=%d, colTicks=%d)",
+                finalZ, tp.ticksElapsed, tp.collisionLoadedTicks);
+    }
+    vh::notify(lmap::formatTeleportDone(doneReq.doneFormat, doneReq.label, doneX, doneY, finalZ).c_str());
 }
 
 uint32_t joaat(const std::string& text) {
@@ -141,6 +272,10 @@ void scriptMain() {
     bool hasFade   = vh::nativeAvailable(ID_IS_SCREEN_FADED_OUT);
     bool hasSpeed  = vh::nativeAvailable(ID_GET_ENTITY_SPEED);
     bool hasInVeh  = vh::nativeAvailable(ID_IS_PED_SITTING_IN_ANY_VEHICLE);
+    const bool hasSetInvincible = vh::nativeAvailable(kIdSetEntityInvincible);
+    const bool hasSetVelocity   = vh::nativeAvailable(kIdSetEntityVelocity);
+    const bool hasGroundZ       = vh::nativeAvailable(ID_GET_GROUND_Z_AND_NORMAL);
+    ActiveTeleport activeTp{};
 
     // Collectibles the game can be asked about directly (cards, flamingos, book swaps).
     // Only on the build whose native table was checked, a few items per tick, repeated
@@ -353,10 +488,12 @@ void scriptMain() {
             }
         }
 
-        // 2. Process pending teleport request
+        // 2. Process pending or active multi-tick safe teleport
         lmap::TeleportRequest tp{};
         if (g_bridge.takeTeleport(tp)) {
-            executeSafeTeleport(tp);
+            startSafeTeleport(activeTp, tp, hasSetInvincible, hasSetVelocity);
+        } else if (activeTp.active) {
+            tickSafeTeleport(activeTp, hasSetInvincible, hasSetVelocity, hasGroundZ);
         }
 
         // 3. Read player telemetry
@@ -845,6 +982,10 @@ void scriptMain() {
         }
 
         vh::wait(0);
+    }
+
+    if (activeTp.active) {
+        restoreTeleportProtection(activeTp, hasSetInvincible);
     }
 }
 
