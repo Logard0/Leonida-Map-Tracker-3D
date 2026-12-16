@@ -41,6 +41,14 @@ struct Config {
     int minimapBlips       = 0;      // game blips on the nearest uncollected markers (0 = off, max 40)
     int minimapBlipRange   = 300;    // metres around the player
     std::string minimapBlipStyle = "blip_style_pickup_object";
+    bool minimapOverlay    = true;   // PNG icon overlay on the in-game minimap
+    int minimapOverlayRange = 220;   // metres around the player (80..600)
+    float minimapRectX     = 0.014f; // normalized minimap left (0..1)
+    float minimapRectY     = 0.788f; // normalized minimap top (0..1)
+    float minimapRectW     = 0.141f; // normalized minimap width (0.05..0.40)
+    float minimapRectH     = 0.172f; // normalized minimap height (0.05..0.40)
+    float minimapIconScale = 0.78f;  // minimap PNG icon scale (0.5..1.5)
+    int minimapMaxIcons    = 10;     // max minimap PNG icons (5..40)
     int cursorProbe = 0;  // research: 1 marks the map centre and pan target on the map, 2 also logs map object changes (cursor_probe.txt)
     bool statProbe = false;  // research: read the statistics of data/stat_probe.txt once, results to stat_probe_results.txt
     bool minimapBlipCatalog = false;  // research: show the candidates of data/minimap_catalog.txt around the player once

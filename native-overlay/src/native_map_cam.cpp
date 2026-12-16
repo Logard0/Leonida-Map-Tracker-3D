@@ -9,8 +9,11 @@ namespace lmap {
 
 namespace {
 
+// Verified GTA VI build 1794606036 RVAs & struct offsets for pause map and live 3D minimap
 constexpr uint32_t  kExpectedBuildTs         = 1794606036u;
 constexpr uintptr_t kRvaMapMgr               = 0x074FC260ull;
+constexpr uintptr_t kRvaMapViewportMgr       = 0x07BC7E60ull;  // singleton owning active/render map viewport contexts
+constexpr uintptr_t kRvaVpCtxVtable          = 0x0630EBF8ull;  // vtable used to validate candidate vpCtx pointers
 constexpr uintptr_t kRvaEventHub             = 0x07F00518ull;
 constexpr uintptr_t kRvaNormToWorldFn        = 0x022DA8C0ull;
 constexpr uint32_t  kMapCamChannelId         = 0x23u;
@@ -23,9 +26,19 @@ constexpr uintptr_t kMapCamInteriorOffset    = 0x3CCull;
 constexpr uintptr_t kMapCamOpeningOffset     = 0x450ull;
 constexpr uintptr_t kMapMgrOpenFlagOffset    = 0x40Dull;
 constexpr uintptr_t kMapMgrTargetOffset      = 0x430ull;  // pan target, under the controller's selector (checked in game)
+constexpr uintptr_t kVpMgrActivePtrsOffset   = 0x148ull;  // vpMgr active vpCtx* array (up to 2)
+constexpr uintptr_t kVpMgrActiveCountOffset  = 0x158ull;
+constexpr uintptr_t kVpMgrRenderPtrsOffset   = 0x228ull;  // vpMgr render vpCtx* array (up to 2)
+constexpr uintptr_t kVpCtxIdOffset           = 0x19A30ull;  // joaat viewport id (e.g. pausemap vs radar)
 constexpr uintptr_t kVpCtxSizeOffset         = 0x19A44ull;
 constexpr uintptr_t kVpCtxGrcViewportOffset  = 0x1A4E0ull;
+constexpr uintptr_t kGrcVpSizeOffset         = 0x404ull;  // fallback RT width/height inside grcViewport
 constexpr uintptr_t kVpCtxValidFlagOffset    = 0x1ABF4ull;
+constexpr uintptr_t kVpCtxZScaleOffset       = 0x19A90ull;  // Z scale factor the game applies to every blip Z before projecting
+constexpr uintptr_t kGrcVpCamZOffset         = 0x738ull;  // grcViewport+0x738: camera centre Z (already scaled)
+constexpr uintptr_t kGrcVpAnchorOffset       = 0x748ull;  // grcViewport+0x748: vertical player anchor on radar
+constexpr uintptr_t kGrcVpOrthoOffset        = 0x750ull;  // grcViewport+0x750: orthographic mode flag
+constexpr uintptr_t kGrcVpCropRectOffset     = 0x940ull;  // grcViewport+0x940: visible sub-rect {left, bottom, right, top} in RT pixels
 
 inline bool ptrOk(uint64_t p) {
     return p >= 0x10000ull && (p >> 47) == 0 && (p & 3ull) == 0;
@@ -62,7 +75,8 @@ bool probeBuildPrologueSeh(uintptr_t base, size_t* outImageSize) {
         if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
         size_t imgSz = nt->OptionalHeader.SizeOfImage;
         if (outImageSize) *outImageSize = imgSz;
-        if (kRvaEventHub + 8 > imgSz || kRvaMapMgr + 8 > imgSz || kRvaNormToWorldFn + 8 > imgSz) {
+        if (kRvaEventHub + 8 > imgSz || kRvaMapMgr + 8 > imgSz ||
+            kRvaMapViewportMgr + 8 > imgSz || kRvaNormToWorldFn + 8 > imgSz) {
             return false;
         }
         const uint8_t expected[8] = {0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE};
@@ -76,6 +90,132 @@ bool probeBuildPrologueSeh(uintptr_t base, size_t* outImageSize) {
 bool copyBlockSeh(uint64_t src, void* dst, size_t bytes) {
     __try {
         std::memcpy(dst, reinterpret_cast<const void*>(src), bytes);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct RawMinimapVp {
+    uint64_t vpCtxPtr;
+    uint32_t vpId;
+    float vpW;
+    float vpH;
+    float zPlane;    // grcViewport+0x738: camera centre Z already scaled by the map's zScale
+    float zScale;    // vpCtx+0x19A90: factor the game applies to every blip Z before projecting
+    float anchor;    // grcViewport+0x748: vertical anchor of the player on the radar
+    uint8_t isOrtho; // grcViewport+0x750
+    float cropRect[4];  // grcViewport+0x940: {left, bottom, right, top}
+    float m00[16];
+    float m40[16];
+    float m80[16];
+    float m200[16];
+};
+
+inline bool validVpSize(float w, float h) {
+    return std::isfinite(w) && std::isfinite(h) &&
+           w > 1.0f && w <= 16384.0f &&
+           h > 1.0f && h <= 16384.0f;
+}
+
+inline void pushUniquePtr(uint64_t outPtrs[4], int* outCount, uint64_t p) {
+    if (!ptrOk(p) || *outCount >= 4) return;
+    for (int i = 0; i < *outCount; ++i) {
+        if (outPtrs[i] == p) return;
+    }
+    outPtrs[(*outCount)++] = p;
+}
+
+bool collectMinimapVpCtxsSeh(uintptr_t base, uint64_t outPtrs[4], int* outCount, bool* outPauseMapOpen) {
+    *outCount = 0;
+    if (outPauseMapOpen) *outPauseMapOpen = false;
+    __try {
+        uint64_t mapMgr = *reinterpret_cast<const uint64_t*>(base + kRvaMapMgr);
+        if (ptrOk(mapMgr)) {
+            uint8_t openByte = *reinterpret_cast<const uint8_t*>(mapMgr + kMapMgrOpenFlagOffset);
+            if (openByte == 1) {
+                if (outPauseMapOpen) *outPauseMapOpen = true;
+                return false;
+            }
+        }
+
+        uint64_t vpMgr = *reinterpret_cast<const uint64_t*>(base + kRvaMapViewportMgr);
+        if (!ptrOk(vpMgr)) return false;
+
+        int32_t activeCount = *reinterpret_cast<const int32_t*>(vpMgr + kVpMgrActiveCountOffset);
+        if (activeCount < 0) activeCount = 0;
+        if (activeCount > 2) activeCount = 2;
+        for (int i = 0; i < activeCount; ++i) {
+            uint64_t p = *reinterpret_cast<const uint64_t*>(vpMgr + kVpMgrActivePtrsOffset + static_cast<uintptr_t>(i) * 8ull);
+            pushUniquePtr(outPtrs, outCount, p);
+        }
+        for (int i = 0; i < 2; ++i) {
+            uint64_t p = *reinterpret_cast<const uint64_t*>(vpMgr + kVpMgrRenderPtrsOffset + static_cast<uintptr_t>(i) * 8ull);
+            pushUniquePtr(outPtrs, outCount, p);
+        }
+        return *outCount > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outCount = 0;
+        return false;
+    }
+}
+
+bool readMinimapVpCtxSeh(uintptr_t base, uint64_t vpCtx, RawMinimapVp* out) {
+    if (!ptrOk(vpCtx)) return false;
+    std::memset(out, 0, sizeof(*out));
+    __try {
+        const uint64_t expectedVtbl = static_cast<uint64_t>(base + kRvaVpCtxVtable);
+        if (*reinterpret_cast<const uint64_t*>(vpCtx) != expectedVtbl) return false;
+
+        const uint8_t vpValid = *reinterpret_cast<const uint8_t*>(vpCtx + kVpCtxValidFlagOffset);
+        if (vpValid == 0) return false;
+
+        const uintptr_t vp = static_cast<uintptr_t>(vpCtx + kVpCtxGrcViewportOffset);
+        float vpW = *reinterpret_cast<const float*>(vpCtx + kVpCtxSizeOffset);
+        float vpH = *reinterpret_cast<const float*>(vpCtx + kVpCtxSizeOffset + 4);
+        if (!validVpSize(vpW, vpH)) {
+            vpW = *reinterpret_cast<const float*>(vp + kGrcVpSizeOffset);
+            vpH = *reinterpret_cast<const float*>(vp + kGrcVpSizeOffset + 4);
+            if (!validVpSize(vpW, vpH)) return false;
+        }
+
+        // Tear-free lock-free double-read barrier: read all 4 projection matrices twice
+        // separated by a MemoryBarrier() and retry if the game thread updated them mid-read.
+        float a00[16], a40[16], a80[16], a200[16];
+        float b00[16], b40[16], b80[16], b200[16];
+        bool consistent = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            std::memcpy(a00,  reinterpret_cast<const void*>(vp + 0x000), 64);
+            std::memcpy(a40,  reinterpret_cast<const void*>(vp + 0x040), 64);
+            std::memcpy(a80,  reinterpret_cast<const void*>(vp + 0x080), 64);
+            std::memcpy(a200, reinterpret_cast<const void*>(vp + 0x200), 64);
+            MemoryBarrier();
+            std::memcpy(b00,  reinterpret_cast<const void*>(vp + 0x000), 64);
+            std::memcpy(b40,  reinterpret_cast<const void*>(vp + 0x040), 64);
+            std::memcpy(b80,  reinterpret_cast<const void*>(vp + 0x080), 64);
+            std::memcpy(b200, reinterpret_cast<const void*>(vp + 0x200), 64);
+            if (std::memcmp(a00, b00, 64) == 0 && std::memcmp(a40, b40, 64) == 0 &&
+                std::memcmp(a80, b80, 64) == 0 && std::memcmp(a200, b200, 64) == 0) {
+                consistent = true;
+                break;
+            }
+            YieldProcessor();
+        }
+        if (!consistent) return false;
+
+        out->vpCtxPtr = vpCtx;
+        out->vpId = *reinterpret_cast<const uint32_t*>(vpCtx + kVpCtxIdOffset);
+        out->vpW = vpW;
+        out->vpH = vpH;
+        out->zPlane  = *reinterpret_cast<const float*>(vp + kGrcVpCamZOffset);
+        out->zScale  = *reinterpret_cast<const float*>(vpCtx + kVpCtxZScaleOffset);
+        out->anchor  = *reinterpret_cast<const float*>(vp + kGrcVpAnchorOffset);
+        out->isOrtho = *reinterpret_cast<const uint8_t*>(vp + kGrcVpOrthoOffset);
+        std::memcpy(out->cropRect, reinterpret_cast<const void*>(vp + kGrcVpCropRectOffset), 16);
+        std::memcpy(out->m00,  b00,  64);
+        std::memcpy(out->m40,  b40,  64);
+        std::memcpy(out->m80,  b80,  64);
+        std::memcpy(out->m200, b200, 64);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -192,6 +332,23 @@ NativeMapSnapshot lerpSnapshot(const NativeMapSnapshot& a, const NativeMapSnapsh
     r.camCenterX = a.camCenterX + (b.camCenterX - a.camCenterX) * t;
     r.camCenterY = a.camCenterY + (b.camCenterY - a.camCenterY) * t;
     r.camZoom = a.camZoom + (b.camZoom - a.camZoom) * t;
+    r.fullComposite = Mat4Col::lerp(a.fullComposite, b.fullComposite, t);
+    return r;
+}
+
+MinimapSnapshot lerpMinimapSnapshot(const MinimapSnapshot& a, const MinimapSnapshot& b, float t) {
+    MinimapSnapshot r = b;
+    r.zPlane = a.zPlane + (b.zPlane - a.zPlane) * t;
+    r.zScale = a.zScale + (b.zScale - a.zScale) * t;
+    r.anchor = a.anchor + (b.anchor - a.anchor) * t;
+    r.playerNx = a.playerNx + (b.playerNx - a.playerNx) * t;
+    r.playerNy = a.playerNy + (b.playerNy - a.playerNy) * t;
+    if (a.hasCrop && b.hasCrop) {
+        r.cropX = a.cropX + (b.cropX - a.cropX) * t;
+        r.cropY = a.cropY + (b.cropY - a.cropY) * t;
+        r.cropW = a.cropW + (b.cropW - a.cropW) * t;
+        r.cropH = a.cropH + (b.cropH - a.cropH) * t;
+    }
     r.fullComposite = Mat4Col::lerp(a.fullComposite, b.fullComposite, t);
     return r;
 }
@@ -375,6 +532,118 @@ bool CameraSyncBuffer::sample(double nowSec, int delayMs, NativeMapSnapshot& out
     return true;
 }
 
+bool MinimapSyncBuffer::holdLast(double nowSec, int delayMs, MinimapSnapshot& out) const {
+    if (m_samples.empty() || nowSec - m_lastSeenSameSec > 0.15) return false;
+    return sample(nowSec, delayMs, out);
+}
+
+void MinimapSyncBuffer::push(double timeSec, const MinimapSnapshot& snap) {
+    if (!snap.active) {
+        clear();
+        return;
+    }
+    if (!m_samples.empty() && (m_samples.back().snap.vpW != snap.vpW ||
+                              m_samples.back().snap.vpH != snap.vpH ||
+                              m_samples.back().snap.screenSpace != snap.screenSpace ||
+                              m_samples.back().snap.vpId != snap.vpId)) {
+        clear();
+    }
+    if (m_samples.empty()) {
+        m_samples.push_back({timeSec, snap});
+        m_lastSeenSameSec = timeSec;
+        return;
+    }
+
+    const auto& last = m_samples.back();
+    if (last.snap.fullComposite.equals(snap.fullComposite) &&
+        last.snap.zPlane == snap.zPlane &&
+        last.snap.zScale == snap.zScale &&
+        last.snap.hasCrop == snap.hasCrop &&
+        last.snap.cropX == snap.cropX &&
+        last.snap.cropY == snap.cropY &&
+        last.snap.cropW == snap.cropW &&
+        last.snap.cropH == snap.cropH) {
+        m_lastSeenSameSec = timeSec;
+        return;
+    }
+
+    // Gap-anchoring: if the radar stood still for >65ms before moving again, insert a resting
+    // duplicate of the previous snapshot right before the new motion sample so interpolation
+    // begins at the actual start of motion rather than smearing across the idle gap.
+    double gap = timeSec - last.timeSec;
+    if (gap > 0.065) {
+        double anchorT = std::max(last.timeSec, m_lastSeenSameSec);
+        if (timeSec - anchorT > 0.045) {
+            anchorT = timeSec - std::clamp(m_estGameFrameSec, 0.010, 0.035);
+        }
+        if (anchorT > last.timeSec + 1e-4 && anchorT < timeSec - 1e-4) {
+            m_samples.push_back({anchorT, last.snap});
+        }
+    } else if (gap >= 0.004 && gap <= 0.065) {
+        m_estGameFrameSec = m_estGameFrameSec * 0.8 + gap * 0.2;
+    }
+
+    m_samples.push_back({timeSec, snap});
+    m_lastSeenSameSec = timeSec;
+    while (m_samples.size() > kMaxSamples) {
+        m_samples.pop_front();
+    }
+}
+
+bool MinimapSyncBuffer::sample(double nowSec, int delayMs, MinimapSnapshot& out) const {
+    if (m_samples.empty()) return false;
+    if (delayMs == 0 || m_samples.size() == 1) {
+        out = m_samples.back().snap;
+        return true;
+    }
+
+    double targetT = nowSec - (static_cast<double>(delayMs) * 0.001);
+
+    if (delayMs > 0) {
+        if (targetT <= m_samples.front().timeSec) {
+            out = m_samples.front().snap;
+            return true;
+        }
+        if (targetT >= m_samples.back().timeSec) {
+            out = m_samples.back().snap;
+            return true;
+        }
+        for (size_t i = m_samples.size() - 1; i > 0; --i) {
+            const auto& prev = m_samples[i - 1];
+            const auto& next = m_samples[i];
+            if (targetT >= prev.timeSec && targetT <= next.timeSec) {
+                double span = next.timeSec - prev.timeSec;
+                float alpha = (span > 1e-6) ? static_cast<float>((targetT - prev.timeSec) / span) : 1.0f;
+                out = lerpMinimapSnapshot(prev.snap, next.snap, std::clamp(alpha, 0.0f, 1.0f));
+                return true;
+            }
+        }
+        out = m_samples.back().snap;
+        return true;
+    }
+
+    const auto& last = m_samples.back();
+    const auto& prev = m_samples[m_samples.size() - 2];
+    if (prev.snap.fullComposite.equals(last.snap.fullComposite)) {
+        out = last.snap;
+        return true;
+    }
+    double dt = last.timeSec - prev.timeSec;
+    double age = std::max(0.0, nowSec - last.timeSec);
+    if (dt < 0.003 || dt > 0.12 || age > dt * 2.6) {
+        out = last.snap;
+        return true;
+    }
+    double decay = 1.0;
+    if (age > dt * 1.2) {
+        decay = std::clamp(1.0 - (age - dt * 1.2) / (dt * 1.4), 0.0, 1.0);
+    }
+    double leadSec = std::clamp(targetT - last.timeSec, 0.0, 0.060) * decay;
+    float t = 1.0f + static_cast<float>(leadSec / dt);
+    out = lerpMinimapSnapshot(prev.snap, last.snap, std::clamp(t, 1.0f, 3.0f));
+    return true;
+}
+
 Mat4Col NativeMapCamReader::computeFullComposite(const Mat4Col& m00, const Mat4Col& m40,
                                                  const Mat4Col& m80, const Mat4Col& m200) {
     Mat4Col a = Mat4Col::mul(m80, m40);
@@ -386,7 +655,11 @@ void NativeMapCamReader::init(void* gameBase, uint32_t gameVersion) {
     m_base = reinterpret_cast<uintptr_t>(gameBase);
     m_verified = false;
     m_loggedFirstOpen = false;
+    m_loggedFirstMinimap = false;
+    m_lastMinimap = MinimapSnapshot{};
+    m_lastMinimapMs = 0;
     m_syncBuf.clear();
+    m_minimapSyncBuf.clear();
     if (!m_base) {
         vh::log("NativeMapCam: getGameBase() returned null");
         return;
@@ -408,6 +681,9 @@ bool NativeMapCamReader::poll(NativeMapSnapshot& out) {
     RawMapCapture raw{};
     const bool captured = readLiveMapCamSeh(m_base, &raw);
     out.mapMgrOpen = raw.mapMgrOpen;
+    if (raw.mapMgrOpen) {
+        clearMinimapSync();
+    }
     m_lastMgr = raw.mapMgrOpen ? raw.mapMgrPtr : 0;
     m_lastCam = raw.foundCam ? raw.mapCamPtr : 0;
     if (!captured) return false;
@@ -447,13 +723,171 @@ bool NativeMapCamReader::poll(NativeMapSnapshot& out) {
     return true;
 }
 
+void NativeMapCamReader::clearMinimapSync() {
+    m_minimapSyncBuf.clear();
+    m_lastMinimap = MinimapSnapshot{};
+    m_lastMinimapMs = 0;
+}
+
+bool NativeMapCamReader::pollMinimapRaw(double playerWx, double playerWy, double playerWz,
+                                        float clientW, float clientH, MinimapSnapshot& out,
+                                        bool* outPauseMapOpen) {
+    out = MinimapSnapshot{};
+    if (outPauseMapOpen) *outPauseMapOpen = false;
+    if (!m_verified || !m_base) return false;
+
+    uint64_t candidates[4] = {};
+    int candCount = 0;
+    bool pauseMapOpen = false;
+    if (!collectMinimapVpCtxsSeh(m_base, candidates, &candCount, &pauseMapOpen)) {
+        if (pauseMapOpen) {
+            if (outPauseMapOpen) *outPauseMapOpen = true;
+            clearMinimapSync();
+        }
+        return false;
+    }
+
+    constexpr uint32_t kPauseMapId = 0x0D90A8D1u;  // joaat("pausemap")
+    MinimapSnapshot best{};
+    bool bestRawCropValid = false;
+    int bestScore = -1;
+
+    for (int i = 0; i < candCount; ++i) {
+        RawMinimapVp raw{};
+        if (!readMinimapVpCtxSeh(m_base, candidates[i], &raw)) continue;
+        if (raw.vpId == kPauseMapId) continue;
+
+        Mat4Col m00{}, m40{}, m80{}, m200{};
+        std::memcpy(m00.c,  raw.m00,  64);
+        std::memcpy(m40.c,  raw.m40,  64);
+        std::memcpy(m80.c,  raw.m80,  64);
+        std::memcpy(m200.c, raw.m200, 64);
+
+        MinimapSnapshot cand{};
+        cand.active = true;
+        cand.vpCtxPtr = raw.vpCtxPtr;
+        cand.vpId = raw.vpId;
+        cand.vpW = raw.vpW;
+        cand.vpH = raw.vpH;
+        cand.zPlane = std::isfinite(raw.zPlane) ? raw.zPlane : 0.0f;
+        cand.zScale = std::isfinite(raw.zScale) ? raw.zScale : -1.0f;
+        cand.anchor = std::isfinite(raw.anchor) ? raw.anchor : 0.5f;
+        cand.isOrtho = raw.isOrtho != 0;
+        cand.fullComposite = computeFullComposite(m00, m40, m80, m200);
+
+        // The radar render target is a fixed 994x624 texture drawn into the HUD minimap frame,
+        // with the visible sub-rect bounds {left, bottom, right, top} at grcViewport+0x940.
+        const bool isMinimapRt = std::fabs(cand.vpW - 994.0f) < 2.0f && std::fabs(cand.vpH - 624.0f) < 2.0f;
+        const float cropL = raw.cropRect[0];
+        const float cropB = raw.cropRect[1];
+        const float cropR = raw.cropRect[2];
+        const float cropT = raw.cropRect[3];
+        const bool rawCropValid =
+            std::isfinite(cropL) && std::isfinite(cropB) &&
+            std::isfinite(cropR) && std::isfinite(cropT) &&
+            cropR > cropL + 1.0f && cropB > cropT + 1.0f &&
+            cropL >= -1.0f && cropT >= -1.0f &&
+            cropR <= cand.vpW + 1.0f && cropB <= cand.vpH + 1.0f;
+        if (rawCropValid) {
+            cand.hasCrop = true;
+            cand.cropX = cropL;
+            cand.cropY = cropT;
+            cand.cropW = cropR - cropL;
+            cand.cropH = cropB - cropT;
+        } else if (isMinimapRt) {
+            cand.hasCrop = true;
+            cand.cropX = 0.0f;
+            cand.cropY = 0.0f;
+            cand.cropW = cand.vpW;
+            cand.cropH = cand.vpW / 1.8036f;
+        }
+
+        float nx = 0.0f, ny = 0.0f;
+        if (!cand.projectWorldToNorm(playerWx, playerWy, cand.projZ(playerWz), nx, ny)) continue;
+        if (nx < -0.15f || nx > 1.15f || ny < -0.15f || ny > 1.15f) continue;
+
+        cand.playerNx = nx;
+        cand.playerNy = ny;
+        cand.screenSpace = !isMinimapRt &&
+                           !(clientW > 1.0f && clientH > 1.0f &&
+                             cand.vpW < clientW * 0.75f && cand.vpH < clientH * 0.75f);
+
+        int score = 0;
+        if (nx >= 0.0f && nx <= 1.0f && ny >= 0.0f && ny <= 1.0f) score += 2;
+        if (isMinimapRt) score += 4;
+        if (score > bestScore) {
+            best = cand;
+            bestRawCropValid = rawCropValid;
+            bestScore = score;
+        }
+    }
+
+    if (!best.active) return false;
+    out = best;
+
+    if (!m_loggedFirstMinimap) {
+        m_loggedFirstMinimap = true;
+        vh::log("MinimapCam: vpCtx=0x%llX id=0x%08X vp=%.0fx%.0f crop=(%.1f,%.1f %.1fx%.1f raw=%d) "
+                "player=(%.1f,%.1f,%.1f) zScale=%.4f zPlane=%.2f anchor=%.3f ortho=%d "
+                "playerProj=(%.3f,%.3f) mode=%s",
+                static_cast<unsigned long long>(out.vpCtxPtr), out.vpId, out.vpW, out.vpH,
+                out.cropX, out.cropY, out.cropW, out.cropH, bestRawCropValid ? 1 : 0,
+                playerWx, playerWy, playerWz, out.zScale, out.zPlane, out.anchor, out.isOrtho ? 1 : 0,
+                out.playerNx, out.playerNy, out.screenSpace ? "screenSpace" : "minimapRT");
+    }
+    return true;
+}
+
+bool NativeMapCamReader::pollMinimap(double playerWx, double playerWy, double playerWz,
+                                     float clientW, float clientH, MinimapSnapshot& out) {
+    const unsigned long long nowMs = GetTickCount64();
+    bool pauseMapOpen = false;
+    if (pollMinimapRaw(playerWx, playerWy, playerWz, clientW, clientH, out, &pauseMapOpen)) {
+        m_lastMinimap = out;
+        m_lastMinimapMs = nowMs;
+        return true;
+    }
+    if (!pauseMapOpen && m_lastMinimap.active && nowMs - m_lastMinimapMs <= 250ull) {
+        out = m_lastMinimap;
+        return true;
+    }
+    return false;
+}
+
+bool NativeMapCamReader::pollMinimapSynced(double nowSec, int syncDelayMs,
+                                           double playerWx, double playerWy, double playerWz,
+                                           float clientW, float clientH, MinimapSnapshot& out) {
+    MinimapSnapshot fresh{};
+    bool pauseMapOpen = false;
+    if (!pollMinimapRaw(playerWx, playerWy, playerWz, clientW, clientH, fresh, &pauseMapOpen)) {
+        if (!pauseMapOpen && m_minimapSyncBuf.holdLast(nowSec, syncDelayMs, out)) {
+            return true;
+        }
+        m_minimapSyncBuf.clear();
+        out = MinimapSnapshot{};
+        return false;
+    }
+    m_minimapSyncBuf.push(nowSec, fresh);
+    if (!m_minimapSyncBuf.sample(nowSec, syncDelayMs, out)) {
+        out = fresh;
+    }
+    return true;
+}
+
 bool NativeMapCamReader::readObjects(void* camOut, void* mgrOut, size_t bytes) const {
     if (!ptrOk(m_lastCam) || !ptrOk(m_lastMgr)) return false;
     return copyBlockSeh(m_lastCam, camOut, bytes) && copyBlockSeh(m_lastMgr, mgrOut, bytes);
 }
 
 int NativeMapCamReader::autoSyncDelayMs() const {
-    return computeAutoSyncDelayMs(m_syncBuf.estGameFrameSec());
+    const double estSec = (m_syncBuf.size() == 0 && m_minimapSyncBuf.size() > 0)
+                              ? m_minimapSyncBuf.estGameFrameSec()
+                              : m_syncBuf.estGameFrameSec();
+    return computeAutoSyncDelayMs(estSec);
+}
+
+int NativeMapCamReader::autoMinimapSyncDelayMs() const {
+    return computeAutoSyncDelayMs(m_minimapSyncBuf.estGameFrameSec());
 }
 
 bool NativeMapCamReader::pollSynced(double nowSec, int syncDelayMs, NativeMapSnapshot& out) {

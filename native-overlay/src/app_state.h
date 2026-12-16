@@ -88,6 +88,9 @@ enum ButtonId : int {
     SET_TRACKER_CORNER = 56,
     SET_GAME_SYNC = 57,
     SET_MINIMAP_BLIPS = 58,
+    SET_MINIMAP_OVERLAY = 59,
+    SET_MINIMAP_MAX_ICONS_MINUS = 60,
+    SET_MINIMAP_MAX_ICONS_PLUS = 61,
 
     // Own filter presets (MapDataStore::kMaxPresets of each)
     BTN_USER_PRESET_ADD = 70,
@@ -114,6 +117,8 @@ struct OverlayAppState {
 
     // Live native world map camera snapshot (updated at display refresh rate)
     NativeMapSnapshot nativeMap;
+    // Live 3D minimap camera snapshot (updated when pause map is closed)
+    MinimapSnapshot minimapSnap;
 
     // Viewport geometry (DIPs)
     float viewW = 1920.0f;
@@ -122,6 +127,7 @@ struct OverlayAppState {
     D2D1_RECT_F listRect{};
     D2D1_RECT_F detailRect{};
     D2D1_RECT_F trackerRect{};  // empty when the collection tracker is not drawn this frame
+    D2D1_RECT_F minimapRect{0.0f, 0.0f, 0.0f, 0.0f};  // active minimap calibration rect while menu is open
     std::vector<HitButton> buttons;
 
     // Projected pins cached each frame for instant hover picking
@@ -274,6 +280,8 @@ struct OverlayAppState {
                 SET_TRACKER_CORNER,
                 SET_GAME_SYNC,
                 SET_MINIMAP_BLIPS,
+                SET_MINIMAP_OVERLAY,
+                SET_MINIMAP_MAX_ICONS_PLUS,
                 SET_SHOW_NEARBY_HUD,
                 SET_SYNC_DELAY_PLUS,
                 SET_ICON_SCALE,

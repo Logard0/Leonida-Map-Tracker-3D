@@ -124,6 +124,22 @@ bool Config::load(const std::filesystem::path& iniPath) {
             minimapBlipRange = std::clamp(std::atoi(v.c_str()), 20, 5000);
         } else if (k == "minimap_blip_style") {
             if (!v.empty()) minimapBlipStyle = v;
+        } else if (k == "minimap_overlay") {
+            minimapOverlay = parseBool(v, true);
+        } else if (k == "minimap_overlay_range") {
+            minimapOverlayRange = std::clamp(std::atoi(v.c_str()), 80, 600);
+        } else if (k == "minimap_rect_x") {
+            minimapRectX = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.0f, 1.0f);
+        } else if (k == "minimap_rect_y") {
+            minimapRectY = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.0f, 1.0f);
+        } else if (k == "minimap_rect_w") {
+            minimapRectW = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.05f, 0.40f);
+        } else if (k == "minimap_rect_h") {
+            minimapRectH = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.05f, 0.40f);
+        } else if (k == "minimap_icon_scale") {
+            minimapIconScale = std::clamp(static_cast<float>(std::atof(v.c_str())), 0.5f, 1.5f);
+        } else if (k == "minimap_max_icons") {
+            minimapMaxIcons = std::clamp(std::atoi(v.c_str()), 5, 40);
         } else if (k == "cursor_probe") {
             cursorProbe = std::clamp(std::atoi(v.c_str()), 0, 2);
         } else if (k == "stat_probe") {
@@ -206,6 +222,14 @@ bool Config::save(const std::filesystem::path& iniPath) const {
     f << "minimap_blips=" << minimapBlips << "\n";
     f << "minimap_blip_range=" << minimapBlipRange << "\n";
     f << "minimap_blip_style=" << minimapBlipStyle << "\n";
+    f << "minimap_overlay=" << (minimapOverlay ? 1 : 0) << "\n";
+    f << "minimap_overlay_range=" << minimapOverlayRange << "\n";
+    f << "minimap_rect_x=" << minimapRectX << "\n";
+    f << "minimap_rect_y=" << minimapRectY << "\n";
+    f << "minimap_rect_w=" << minimapRectW << "\n";
+    f << "minimap_rect_h=" << minimapRectH << "\n";
+    f << "minimap_icon_scale=" << minimapIconScale << "\n";
+    f << "minimap_max_icons=" << minimapMaxIcons << "\n";
     if (minimapBlipCatalog) f << "minimap_blip_catalog=1\n";
     if (statProbe) f << "stat_probe=1\n";
     if (cursorProbe) f << "cursor_probe=" << cursorProbe << "\n";

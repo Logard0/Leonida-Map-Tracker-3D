@@ -289,6 +289,19 @@ void InputController::executeButton(OverlayAppState& st, SharedBridge& bridge, c
             st.saveConfig();
             break;
         }
+        case SET_MINIMAP_OVERLAY:
+            st.cfg.minimapOverlay = !st.cfg.minimapOverlay;
+            if (st.cfg.minimapOverlay) st.cfg.minimapBlips = 0;
+            st.saveConfig();
+            break;
+        case SET_MINIMAP_MAX_ICONS_MINUS:
+            st.cfg.minimapMaxIcons = std::clamp(st.cfg.minimapMaxIcons - 5, 5, 40);
+            st.saveConfig();
+            break;
+        case SET_MINIMAP_MAX_ICONS_PLUS:
+            st.cfg.minimapMaxIcons = std::clamp(st.cfg.minimapMaxIcons + (dir >= 0 ? 5 : -5), 5, 40);
+            st.saveConfig();
+            break;
         case SET_TRACKER_CORNER:
             // Picking a corner also drops a position set by dragging the panel.
             if (st.cfg.trackerX < 0.0f || st.cfg.trackerY < 0.0f) {
@@ -436,7 +449,7 @@ void InputController::updateFrame(OverlayAppState& st, SharedBridge& bridge, con
     bool ourProcFg = (fgPid == GetCurrentProcessId());
 
     // The menu closed mid-drag (key press, focus loss): keep where the panel was dropped.
-    if (m_dragTracker && !st.menuOpen) onLButtonUp(st);
+    if ((m_dragTracker || m_dragMinimap || m_resizeMinimap) && !st.menuOpen) onLButtonUp(st);
 
     // 2. Track live OS mouse hover over the game's native world map EVEN WHILE CLICK-THROUGH!
     if (ourProcFg && st.nativeMap.active && st.cfg.overlayEnabled && !st.menuOpen && gameHwnd) {
@@ -520,6 +533,30 @@ void InputController::onMouseMove(OverlayAppState& st, float x, float y) {
         return;
     }
 
+    if (m_resizeMinimap) {
+        if (st.viewW > 1.0f && st.viewH > 1.0f) {
+            float newRight = x + m_dragOffsetX;
+            float newBottom = y + m_dragOffsetY;
+            float maxW = std::min(0.40f, std::max(0.05f, 1.0f - st.cfg.minimapRectX));
+            float maxH = std::min(0.40f, std::max(0.05f, 1.0f - st.cfg.minimapRectY));
+            st.cfg.minimapRectW = std::clamp((newRight - st.minimapRect.left) / st.viewW, 0.05f, maxW);
+            st.cfg.minimapRectH = std::clamp((newBottom - st.minimapRect.top) / st.viewH, 0.05f, maxH);
+        }
+        return;
+    }
+
+    if (m_dragMinimap) {
+        if (st.viewW > 1.0f && st.viewH > 1.0f) {
+            float newLeft = x - m_dragOffsetX;
+            float newTop = y - m_dragOffsetY;
+            float maxX = std::max(0.0f, 1.0f - st.cfg.minimapRectW);
+            float maxY = std::max(0.0f, 1.0f - st.cfg.minimapRectH);
+            st.cfg.minimapRectX = std::clamp(newLeft / st.viewW, 0.0f, maxX);
+            st.cfg.minimapRectY = std::clamp(newTop / st.viewH, 0.0f, maxY);
+        }
+        return;
+    }
+
     if (st.nativeMap.active && !ptInRect(st.menuRect, x, y) &&
         !(st.activeDetailMarker().valid() && ptInRect(st.detailRect, x, y))) {
         MarkerRef picked = pickProjectedPinNear(st, x, y, 20.0f, st.hoveredMarker);
@@ -550,6 +587,27 @@ void InputController::onLButtonDown(OverlayAppState& st, SharedBridge& bridge, c
         m_dragOffsetX = x - st.trackerRect.left;
         m_dragOffsetY = y - st.trackerRect.top;
         return;
+    }
+
+    if (st.menuOpen && st.cfg.minimapOverlay &&
+        st.minimapRect.right > st.minimapRect.left && st.minimapRect.bottom > st.minimapRect.top &&
+        !ptInRect(st.menuRect, x, y)) {
+        D2D1_RECT_F handle{
+            st.minimapRect.right - 16.0f, st.minimapRect.bottom - 16.0f,
+            st.minimapRect.right, st.minimapRect.bottom
+        };
+        if (ptInRect(handle, x, y)) {
+            m_resizeMinimap = true;
+            m_dragOffsetX = st.minimapRect.right - x;
+            m_dragOffsetY = st.minimapRect.bottom - y;
+            return;
+        }
+        if (ptInRect(st.minimapRect, x, y)) {
+            m_dragMinimap = true;
+            m_dragOffsetX = x - st.minimapRect.left;
+            m_dragOffsetY = y - st.minimapRect.top;
+            return;
+        }
     }
 
     if (st.activeDetailMarker().valid() && ptInRect(st.detailRect, x, y)) {
@@ -585,16 +643,44 @@ void InputController::onLButtonDown(OverlayAppState& st, SharedBridge& bridge, c
 }
 
 void InputController::onLButtonUp(OverlayAppState& st) {
-    if (!m_dragTracker) return;
-    m_dragTracker = false;
-    // Store the position as drawn (the renderer keeps the panel inside the view).
-    st.cfg.trackerX = st.trackerRect.left;
-    st.cfg.trackerY = st.trackerRect.top;
-    st.saveConfig();
+    if (m_dragTracker) {
+        m_dragTracker = false;
+        // Store the position as drawn (the renderer keeps the panel inside the view).
+        st.cfg.trackerX = st.trackerRect.left;
+        st.cfg.trackerY = st.trackerRect.top;
+        st.saveConfig();
+        return;
+    }
+    if (m_dragMinimap || m_resizeMinimap) {
+        m_dragMinimap = false;
+        m_resizeMinimap = false;
+        st.saveConfig();
+    }
 }
 
 void InputController::onMouseWheel(OverlayAppState& st, float x, float y, int delta) {
     float notches = static_cast<float>(delta) / 120.0f;
+
+    if (st.menuOpen && st.cfg.minimapOverlay &&
+        st.minimapRect.right > st.minimapRect.left && st.minimapRect.bottom > st.minimapRect.top &&
+        !ptInRect(st.menuRect, x, y)) {
+        D2D1_RECT_F handle{
+            st.minimapRect.right - 16.0f, st.minimapRect.bottom - 16.0f,
+            st.minimapRect.right, st.minimapRect.bottom
+        };
+        if (ptInRect(handle, x, y)) {
+            m_resizeMinimap = true;
+            m_dragOffsetX = st.minimapRect.right - x;
+            m_dragOffsetY = st.minimapRect.bottom - y;
+            return;
+        }
+        if (ptInRect(st.minimapRect, x, y)) {
+            m_dragMinimap = true;
+            m_dragOffsetX = x - st.minimapRect.left;
+            m_dragOffsetY = y - st.minimapRect.top;
+            return;
+        }
+    }
 
     if (st.activeDetailMarker().valid() && ptInRect(st.detailRect, x, y)) {
         st.detailScroll = std::max(0.0f, st.detailScroll - notches * 44.0f);

@@ -17,27 +17,27 @@ label * 0x33E2E9FD
 
 # Exact icons
 blip_style_pickup_weapon blip_weapon_pistol Unique Weapon Variant
-blip_style_pickup_object blip_cash Robberies
-blip_style_pickup_object blip_emoji_diamond Low-End Jewelry Store
-blip_style_pickup_object blip_emoji_diamond High-End Jewelry Store
-blip_style_pickup_object blip_emoji_money Gold Doubloon
-blip_style_pickup_object blip_emoji_money Kenton's Treasure
+blip_style_pickup_object - Robberies
+blip_style_pickup_object - Low-End Jewelry Store
+blip_style_pickup_object - High-End Jewelry Store
+blip_style_pickup_object - Gold Doubloon
+blip_style_pickup_object - Kenton's Treasure
 blip_style_pickup_object blip_boat Shipwreck
 blip_style_pickup_object blip_car Standout Vehicles
 blip_style_pickup_object blip_car Rare Vehicle
 blip_style_pickup_object blip_car Randy Vehicle
 blip_style_pickup_object blip_car Moses Vehicle
 blip_style_pickup_object blip_car Wyman's Untowables
-blip_style_pickup_object blip_emoji_skull Illegal Operations
+blip_style_pickup_object - Illegal Operations
 blip_style_pickup_object blip_car Stunts
 blip_style_pickup_object blip_car Racing
-blip_style_pickup_object blip_emoji_star Collectible Cards
-blip_style_pickup_object blip_emoji_fire Meteorite
-blip_style_pickup_object blip_emoji_camera WAiNK Locations
-blip_style_pickup_object blip_emoji_camera Underwater Discoveries
-blip_style_pickup_object blip_emoji_eyes AHOL Street Art - Geographies of Trash
-blip_style_pickup_object blip_emoji_heart Cocaine Flamingo
-blip_style_pickup_object blip_emoji_sunglasses Style
+blip_style_pickup_object - Collectible Cards
+blip_style_pickup_object - Meteorite
+blip_style_pickup_object - WAiNK Locations
+blip_style_pickup_object - Underwater Discoveries
+blip_style_pickup_object - AHOL Street Art - Geographies of Trash
+blip_style_pickup_object - Cocaine Flamingo
+blip_style_pickup_object - Style
 
 # No matching icon known yet: told apart by style (colour) only
 blip_style_investigation - Exploration

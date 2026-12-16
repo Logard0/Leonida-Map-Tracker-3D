@@ -16,7 +16,9 @@ struct PlayerTelemetry {
     double wz = 0.0;
     float pedHeadingRad = 0.0f;
     float camHeadingRad = 0.0f;
-    float speedMs = 0.0f;
+    float camHeadingDeg = 0.0f;  // Gameplay camera yaw in degrees [0, 360): 0 = North (+Y), +CCW (90 = West/-X)
+    float speedMs = 0.0f;        // Smoothed speed in m/s
+    bool headingValid = false;
     bool inVehicle = false;
     bool screenFadedOut = false;
     uint64_t tickCount = 0;

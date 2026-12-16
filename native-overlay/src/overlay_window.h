@@ -35,7 +35,7 @@ private:
     void releaseGraphics();
 
     HWND findGameWindow() const;
-    void syncToGameWindow();
+    void syncToGameWindow(const PlayerTelemetry& tel);
     void setMenuMode(bool open);
 
     static LRESULT CALLBACK wndProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

@@ -268,14 +268,30 @@ void scriptMain() {
             dataDir.string().c_str());
     g_overlay.start(g_module, dataDir, &g_bridge);
 
-    bool hasCamRot = vh::nativeAvailable(ID_GET_GAMEPLAY_CAM_ROT);
-    bool hasFade   = vh::nativeAvailable(ID_IS_SCREEN_FADED_OUT);
-    bool hasSpeed  = vh::nativeAvailable(ID_GET_ENTITY_SPEED);
-    bool hasInVeh  = vh::nativeAvailable(ID_IS_PED_SITTING_IN_ANY_VEHICLE);
+    bool hasCamRot  = vh::nativeAvailable(ID_GET_GAMEPLAY_CAM_ROT);
+    bool hasHeading = vh::nativeAvailable(ID_GET_ENTITY_HEADING);
+    bool hasFade    = vh::nativeAvailable(ID_IS_SCREEN_FADED_OUT);
+    bool hasSpeed   = vh::nativeAvailable(ID_GET_ENTITY_SPEED);
+    bool hasInVeh   = vh::nativeAvailable(ID_IS_PED_SITTING_IN_ANY_VEHICLE);
+    bool hasGetVeh  = vh::nativeAvailable(ID_GET_VEHICLE_PED_IS_USING);
     const bool hasSetInvincible = vh::nativeAvailable(kIdSetEntityInvincible);
     const bool hasSetVelocity   = vh::nativeAvailable(kIdSetEntityVelocity);
     const bool hasGroundZ       = vh::nativeAvailable(ID_GET_GROUND_Z_AND_NORMAL);
     ActiveTeleport activeTp{};
+
+    // Persistent telemetry state for speed smoothing and position-delta fallback
+    bool hasPrevPos = false;
+    double prevWx = 0.0;
+    double prevWy = 0.0;
+    ULONGLONG prevSpeedTickMs = 0;
+    float smoothedSpeedMs = 0.0f;
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    auto normalizeDeg360 = [](float deg) -> float {
+        float d = std::fmod(deg, 360.0f);
+        if (d < 0.0f) d += 360.0f;
+        if (d >= 360.0f) d -= 360.0f;
+        return d;
+    };
 
     // Collectibles the game can be asked about directly (cards, flamingos, book swaps).
     // Only on the build whose native table was checked, a few items per tick, repeated
@@ -510,11 +526,83 @@ void scriptMain() {
                 tel.wx = pos.x;
                 tel.wy = pos.y;
                 tel.wz = pos.z;
-                tel.pedHeadingRad = getEntityHeading(ped);
-                tel.camHeadingRad = hasCamRot ? getGameplayCamRot(2).z : tel.pedHeadingRad;
-                tel.speedMs = hasSpeed ? getEntitySpeed(ped) : 0.0f;
+
+                float pedHeadingDeg = 0.0f;
+                bool pedHeadingOk = false;
+                if (hasHeading) {
+                    float h = getEntityHeading(ped);
+                    if (std::isfinite(h)) {
+                        // GTA VI returns radians (0 = North, +CCW); convert if degrees are ever returned
+                        if (std::fabs(h) <= 6.5f) h /= kDegToRad;
+                        pedHeadingDeg = normalizeDeg360(h);
+                        pedHeadingOk = true;
+                        tel.pedHeadingRad = pedHeadingDeg * kDegToRad;
+                    }
+                }
+
+                if (hasCamRot) {
+                    float cz = getGameplayCamRot(2).z;
+                    if (std::isfinite(cz)) {
+                        if (std::fabs(cz) <= 6.5f) cz /= kDegToRad;  // radians -> degrees
+                        tel.camHeadingDeg = normalizeDeg360(cz);
+                        tel.camHeadingRad = tel.camHeadingDeg * kDegToRad;
+                        tel.headingValid = true;
+                    }
+                }
+                if (!tel.headingValid && pedHeadingOk) {
+                    tel.camHeadingDeg = pedHeadingDeg;
+                    tel.camHeadingRad = tel.pedHeadingRad;
+                    tel.headingValid = true;
+                }
+
                 tel.inVehicle = hasInVeh ? (isPedSittingInAnyVehicle(ped) != FALSE) : false;
+
+                const ULONGLONG nowMs = GetTickCount64();
+                float rawSpeedMs = 0.0f;
+                bool speedSampled = false;
+                if (hasSpeed) {
+                    vh::Entity speedEnt = ped;
+                    if (tel.inVehicle && hasGetVeh) {
+                        vh::Vehicle veh = getVehiclePedIsUsing(ped, FALSE);
+                        if (veh.valid() && doesEntityExist(veh)) {
+                            speedEnt = veh;
+                        }
+                    }
+                    float s = getEntitySpeed(speedEnt);
+                    if (std::isfinite(s) && s >= 0.0f && s < 500.0f) {
+                        rawSpeedMs = s;
+                        speedSampled = true;
+                    }
+                }
+                if (!speedSampled && hasPrevPos) {
+                    const ULONGLONG dtMs = nowMs - prevSpeedTickMs;
+                    if (dtMs >= 16 && dtMs <= 1000) {
+                        const double dist = std::hypot(tel.wx - prevWx, tel.wy - prevWy);
+                        if (dist < 150.0) {
+                            rawSpeedMs = static_cast<float>(dist / (static_cast<double>(dtMs) * 0.001));
+                            speedSampled = true;
+                        }
+                    }
+                }
+
+                if (!hasPrevPos) {
+                    smoothedSpeedMs = speedSampled ? rawSpeedMs : 0.0f;
+                } else if (speedSampled) {
+                    const float dtSec = std::clamp(static_cast<float>(nowMs - prevSpeedTickMs) * 0.001f, 0.0f, 0.5f);
+                    const float alpha = (dtSec > 0.0f) ? (1.0f - std::exp(-dtSec / 0.25f)) : 0.25f;
+                    smoothedSpeedMs += alpha * (rawSpeedMs - smoothedSpeedMs);
+                    if (smoothedSpeedMs < 0.05f) smoothedSpeedMs = 0.0f;
+                }
+                prevWx = tel.wx;
+                prevWy = tel.wy;
+                prevSpeedTickMs = nowMs;
+                hasPrevPos = true;
+                tel.speedMs = smoothedSpeedMs;
             }
+        }
+        if (!tel.valid) {
+            hasPrevPos = false;
+            smoothedSpeedMs = 0.0f;
         }
 
         g_bridge.updateTelemetry(tel);
@@ -886,127 +974,154 @@ void scriptMain() {
             }
         }
 
-        // 6. Minimap blips
-        auto removeBlip = [](int handle) {
-            // REMOVE_BLIP takes the address of the handle and zeroes it
-            uint64_t handleSlot = static_cast<uint32_t>(handle);
-            vh::invoke<void>(ID_REMOVE_BLIP, reinterpret_cast<uint64_t>(&handleSlot));
-        };
-        auto blipExists = [](int handle) {
-            return handle != 0 && vh::invoke<int>(ID_DOES_BLIP_EXIST, static_cast<uint64_t>(static_cast<uint32_t>(handle))) != 0;
-        };
-        const uint32_t defaultStyle = joaat(g_overlay.config().minimapBlipStyle);
+        // 6. Minimap blips (skip entirely when disabled and no live blips/catalog remain)
+        const bool blipsEnabled = g_overlay.config().minimapBlips > 0;
+        const bool pauseMapOpen = g_bridge.nativeMapOpen.load(std::memory_order_relaxed);
+        const bool needBlipWork = hasBlips && (blipsEnabled || !blips.empty() || catalogActive || !catalogNames.empty());
+        if (needBlipWork) {
+            auto removeBlip = [](int handle) {
+                // REMOVE_BLIP takes the address of the handle and zeroes it
+                uint64_t handleSlot = static_cast<uint32_t>(handle);
+                vh::invoke<void>(ID_REMOVE_BLIP, reinterpret_cast<uint64_t>(&handleSlot));
+            };
+            auto blipExists = [](int handle) {
+                return handle != 0 && vh::invoke<int>(ID_DOES_BLIP_EXIST, static_cast<uint64_t>(static_cast<uint32_t>(handle))) != 0;
+            };
 
-        // 6a. Research catalog
-        if (hasBlips && !catalogNames.empty() && !catalogShown && pedValidTicks > 240 && tel.valid && !tel.screenFadedOut) {
-            catalogShown = true;
-            catalogActive = true;
-            catalogEndMs = GetTickCount64() + 300000;
-            for (auto& b : blips) {
-                if (blipExists(b.handle)) removeBlip(b.handle);
-            }
-            blips.clear();
-            const float z = static_cast<float>(tel.wz);
-            for (size_t i = 0; i < catalogNames.size() && i < 48; ++i) {
-                const int ring = static_cast<int>(i / 12);
-                const int clock = static_cast<int>(i % 12);
-                const double radius = 40.0 * (ring + 1);
-                const double angle = clock * 3.14159265358979 / 6.0;  // clockwise from north (+y)
-                const vh::Vector3 pos{static_cast<float>(tel.wx + radius * std::sin(angle)),
-                                      static_cast<float>(tel.wy + radius * std::cos(angle)), z, 0.0f};
-                // A line: <name> [sprite flag 0|1, default 1] [label key 0x...]
-                std::istringstream fields(catalogNames[i]);
-                std::string name, flagText, labelText;
-                fields >> name >> flagText >> labelText;
-                const uint64_t spriteFlag = flagText == "0" ? 0u : 1u;
-                const uint32_t label = labelText.rfind("0x", 0) == 0
-                    ? static_cast<uint32_t>(std::strtoul(labelText.c_str(), nullptr, 16)) : 0u;
-                const bool isStyle = name.rfind("blip_style_", 0) == 0;
-                const int handle = vh::invoke<int>(ID_BLIP_ADD_FOR_COORDS,
-                                                   static_cast<uint64_t>(isStyle ? joaat(name) : defaultStyle), pos);
-                const bool exists = blipExists(handle);
-                if (exists && !isStyle && hasBlipSprite) {
-                    vh::invoke<void>(ID_SET_BLIP_SPRITE, static_cast<uint64_t>(static_cast<uint32_t>(handle)),
-                                     static_cast<uint64_t>(joaat(name)), spriteFlag);
+            // If native minimap blips were just turned off, clear any remaining game blips immediately
+            if (!blipsEnabled && !blips.empty() && !catalogActive) {
+                for (auto& b : blips) {
+                    if (blipExists(b.handle)) removeBlip(b.handle);
                 }
-                if (exists && label != 0 && hasBlipLabel) {
-                    vh::invoke<void>(ID_SET_BLIP_LABEL_KEY, static_cast<uint64_t>(static_cast<uint32_t>(handle)),
-                                     static_cast<uint64_t>(label));
-                }
-                if (exists) catalogHandles.push_back(handle);
-                vh::log("Minimap catalog: ring %d (%.0f m), %d o'clock: %s flag=%llu label=%08X -> handle=%d exists=%d",
-                        ring + 1, radius, clock == 0 ? 12 : clock, name.c_str(),
-                        static_cast<unsigned long long>(spriteFlag), label, handle, exists ? 1 : 0);
+                blips.clear();
+                blipSeenVersion = ~0ull;
             }
-        }
-        if (catalogActive && GetTickCount64() >= catalogEndMs) {
-            for (int handle : catalogHandles) {
-                if (blipExists(handle)) removeBlip(handle);
-            }
-            catalogHandles.clear();
-            catalogActive = false;
-            blipSeenVersion = ~0ull;  // redraw the usual blips at once
-            vh::log("Minimap catalog: removed");
-        }
 
-        // 6b. Usual blips on the nearest uncollected markers
-        if (hasBlips && !blipFailed && !catalogActive && pedValidTicks > 120 && !tel.screenFadedOut &&
-            g_bridge.takeMinimapTargets(blipSeenVersion, blipTargets)) {
-            const float z = static_cast<float>(tel.wz);
-            std::vector<bool> targetDone(blipTargets.size(), false);
-            for (auto& b : blips) {
-                b.keep = false;
-                // A blip the game dropped by itself (another save loaded) is simply forgotten
-                if (!blipExists(b.handle)) {
-                    b.handle = 0;
-                    continue;
+            // While the pause world map is open, remove all live native blips and skip creating them
+            // so the pause map never shows duplicate native blips or the "Pick-up" card.
+            if (pauseMapOpen) {
+                if (!blips.empty()) {
+                    for (auto& b : blips) {
+                        if (blipExists(b.handle)) removeBlip(b.handle);
+                    }
+                    blips.clear();
                 }
-                for (size_t i = 0; i < blipTargets.size(); ++i) {
-                    if (!targetDone[i] && blipTargets[i].id == b.targetId) {
-                        targetDone[i] = true;
-                        b.keep = true;
-                        break;
+                blipSeenVersion = 0;
+            }
+
+            // 6a. Research catalog
+            if (!catalogNames.empty() && !catalogShown && pedValidTicks > 240 && tel.valid && !tel.screenFadedOut) {
+                const uint32_t defaultStyle = joaat(g_overlay.config().minimapBlipStyle);
+                catalogShown = true;
+                catalogActive = true;
+                catalogEndMs = GetTickCount64() + 300000;
+                for (auto& b : blips) {
+                    if (blipExists(b.handle)) removeBlip(b.handle);
+                }
+                blips.clear();
+                const float z = static_cast<float>(tel.wz);
+                for (size_t i = 0; i < catalogNames.size() && i < 48; ++i) {
+                    const int ring = static_cast<int>(i / 12);
+                    const int clock = static_cast<int>(i % 12);
+                    const double radius = 40.0 * (ring + 1);
+                    const double angle = clock * 3.14159265358979 / 6.0;  // clockwise from north (+y)
+                    const vh::Vector3 pos{static_cast<float>(tel.wx + radius * std::sin(angle)),
+                                          static_cast<float>(tel.wy + radius * std::cos(angle)), z, 0.0f};
+                    // A line: <name> [sprite flag 0|1, default 1] [label key 0x...]
+                    std::istringstream fields(catalogNames[i]);
+                    std::string name, flagText, labelText;
+                    fields >> name >> flagText >> labelText;
+                    const uint64_t spriteFlag = flagText == "0" ? 0u : 1u;
+                    const uint32_t label = labelText.rfind("0x", 0) == 0
+                        ? static_cast<uint32_t>(std::strtoul(labelText.c_str(), nullptr, 16)) : 0u;
+                    const bool isStyle = name.rfind("blip_style_", 0) == 0;
+                    const int handle = vh::invoke<int>(ID_BLIP_ADD_FOR_COORDS,
+                                                       static_cast<uint64_t>(isStyle ? joaat(name) : defaultStyle), pos);
+                    const bool exists = blipExists(handle);
+                    if (exists && !isStyle && hasBlipSprite) {
+                        vh::invoke<void>(ID_SET_BLIP_SPRITE, static_cast<uint64_t>(static_cast<uint32_t>(handle)),
+                                         static_cast<uint64_t>(joaat(name)), spriteFlag);
+                    }
+                    if (exists && label != 0 && hasBlipLabel) {
+                        vh::invoke<void>(ID_SET_BLIP_LABEL_KEY, static_cast<uint64_t>(static_cast<uint32_t>(handle)),
+                                         static_cast<uint64_t>(label));
+                    }
+                    if (exists) catalogHandles.push_back(handle);
+                    vh::log("Minimap catalog: ring %d (%.0f m), %d o'clock: %s flag=%llu label=%08X -> handle=%d exists=%d",
+                            ring + 1, radius, clock == 0 ? 12 : clock, name.c_str(),
+                            static_cast<unsigned long long>(spriteFlag), label, handle, exists ? 1 : 0);
+                }
+            }
+            if (catalogActive && GetTickCount64() >= catalogEndMs) {
+                for (int handle : catalogHandles) {
+                    if (blipExists(handle)) removeBlip(handle);
+                }
+                catalogHandles.clear();
+                catalogActive = false;
+                blipSeenVersion = ~0ull;  // redraw the usual blips at once
+                vh::log("Minimap catalog: removed");
+            }
+
+            // 6b. Usual blips on the nearest uncollected markers
+            if (blipsEnabled && !pauseMapOpen && !blipFailed && !catalogActive && pedValidTicks > 120 && !tel.screenFadedOut &&
+                g_bridge.takeMinimapTargets(blipSeenVersion, blipTargets)) {
+                const uint32_t defaultStyle = joaat(g_overlay.config().minimapBlipStyle);
+                const float z = static_cast<float>(tel.wz);
+                std::vector<bool> targetDone(blipTargets.size(), false);
+                for (auto& b : blips) {
+                    b.keep = false;
+                    // A blip the game dropped by itself (another save loaded) is simply forgotten
+                    if (!blipExists(b.handle)) {
+                        b.handle = 0;
+                        continue;
+                    }
+                    for (size_t i = 0; i < blipTargets.size(); ++i) {
+                        if (!targetDone[i] && blipTargets[i].id == b.targetId) {
+                            targetDone[i] = true;
+                            b.keep = true;
+                            break;
+                        }
+                    }
+                    if (!b.keep) {
+                        removeBlip(b.handle);
+                        b.handle = 0;
                     }
                 }
-                if (!b.keep) {
-                    removeBlip(b.handle);
-                    b.handle = 0;
+                blips.erase(std::remove_if(blips.begin(), blips.end(), [](const LiveBlip& b) { return b.handle == 0; }),
+                            blips.end());
+                for (size_t i = 0; i < blipTargets.size(); ++i) {
+                    if (targetDone[i]) continue;
+                    const auto& target = blipTargets[i];
+                    const vh::Vector3 pos{static_cast<float>(target.wx), static_cast<float>(target.wy), z, 0.0f};
+                    const uint32_t style = target.style != 0 ? target.style : defaultStyle;
+                    int handle = vh::invoke<int>(ID_BLIP_ADD_FOR_COORDS, static_cast<uint64_t>(style), pos);
+                    bool exists = blipExists(handle);
+                    if (!exists && style != defaultStyle) {
+                        // A style this build does not know: fall back to the default one
+                        handle = vh::invoke<int>(ID_BLIP_ADD_FOR_COORDS, static_cast<uint64_t>(defaultStyle), pos);
+                        exists = blipExists(handle);
+                    }
+                    const bool setSprite = exists && target.sprite != 0 && hasBlipSprite;
+                    if (setSprite) {
+                        vh::invoke<void>(ID_SET_BLIP_SPRITE, static_cast<uint64_t>(static_cast<uint32_t>(handle)),
+                                         static_cast<uint64_t>(target.sprite), static_cast<uint64_t>(1));
+                    }
+                    if (exists && target.label != 0 && hasBlipLabel) {
+                        vh::invoke<void>(ID_SET_BLIP_LABEL_KEY, static_cast<uint64_t>(static_cast<uint32_t>(handle)),
+                                         static_cast<uint64_t>(target.label));
+                    }
+                    if (blipLogged[target.rule]++ < 2) {
+                        vh::log("Minimap blips: rule %d blip at (%.0f, %.0f, %.0f) -> handle=%d exists=%d style=%08X sprite=%08X label=%08X",
+                                target.rule, pos.x, pos.y, pos.z, handle, exists ? 1 : 0, style, setSprite ? target.sprite : 0u,
+                                target.label);
+                    }
+                    if (!exists) {
+                        blipFailed = true;
+                        vh::log("Minimap blips: the game refused the blip, feature stopped for this session");
+                        break;
+                    }
+                    blips.push_back({handle, target.id, true});
                 }
-            }
-            blips.erase(std::remove_if(blips.begin(), blips.end(), [](const LiveBlip& b) { return b.handle == 0; }),
-                        blips.end());
-            for (size_t i = 0; i < blipTargets.size(); ++i) {
-                if (targetDone[i]) continue;
-                const auto& target = blipTargets[i];
-                const vh::Vector3 pos{static_cast<float>(target.wx), static_cast<float>(target.wy), z, 0.0f};
-                const uint32_t style = target.style != 0 ? target.style : defaultStyle;
-                int handle = vh::invoke<int>(ID_BLIP_ADD_FOR_COORDS, static_cast<uint64_t>(style), pos);
-                bool exists = blipExists(handle);
-                if (!exists && style != defaultStyle) {
-                    // A style this build does not know: fall back to the default one
-                    handle = vh::invoke<int>(ID_BLIP_ADD_FOR_COORDS, static_cast<uint64_t>(defaultStyle), pos);
-                    exists = blipExists(handle);
-                }
-                const bool setSprite = exists && target.sprite != 0 && hasBlipSprite;
-                if (setSprite) {
-                    vh::invoke<void>(ID_SET_BLIP_SPRITE, static_cast<uint64_t>(static_cast<uint32_t>(handle)),
-                                     static_cast<uint64_t>(target.sprite), static_cast<uint64_t>(1));
-                }
-                if (exists && target.label != 0 && hasBlipLabel) {
-                    vh::invoke<void>(ID_SET_BLIP_LABEL_KEY, static_cast<uint64_t>(static_cast<uint32_t>(handle)),
-                                     static_cast<uint64_t>(target.label));
-                }
-                if (blipLogged[target.rule]++ < 2) {
-                    vh::log("Minimap blips: rule %d blip at (%.0f, %.0f, %.0f) -> handle=%d exists=%d style=%08X sprite=%08X label=%08X",
-                            target.rule, pos.x, pos.y, pos.z, handle, exists ? 1 : 0, style, setSprite ? target.sprite : 0u,
-                            target.label);
-                }
-                if (!exists) {
-                    blipFailed = true;
-                    vh::log("Minimap blips: the game refused the blip, feature stopped for this session");
-                    break;
-                }
-                blips.push_back({handle, target.id, true});
             }
         }
 

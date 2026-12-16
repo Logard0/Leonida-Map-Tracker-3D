@@ -4,6 +4,7 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <unordered_map>
@@ -260,7 +261,7 @@ void OverlayWindow::setMenuMode(bool open) {
     }
 }
 
-void OverlayWindow::syncToGameWindow() {
+void OverlayWindow::syncToGameWindow(const PlayerTelemetry& tel) {
     m_gameHwnd = findGameWindow();
     if (!m_gameHwnd || !m_hwnd) return;
 
@@ -273,8 +274,11 @@ void OverlayWindow::syncToGameWindow() {
         setMenuMode(false);
     }
 
-    bool needDraw = m_state.nativeMap.active || m_state.menuOpen ||
-                    m_state.cfg.showNearbyHud || m_state.toastTimer > 0.0;
+    const bool needMinimapOverlay = !m_state.nativeMap.active && !m_state.menuOpen &&
+                                    m_state.cfg.overlayEnabled && m_state.cfg.minimapOverlay &&
+                                    tel.valid && !tel.screenFadedOut;
+    bool needDraw = (m_state.nativeMap.active && m_state.cfg.overlayEnabled) || m_state.menuOpen ||
+                    m_state.cfg.showNearbyHud || m_state.toastTimer > 0.0 || needMinimapOverlay;
     bool shouldShow = ourProcActive && needDraw;
     if (shouldShow != m_visible) {
         ShowWindow(m_hwnd, shouldShow ? (m_state.menuOpen ? SW_SHOW : SW_SHOWNOACTIVATE) : SW_HIDE);
@@ -406,8 +410,19 @@ void OverlayWindow::threadMain() {
     bool prevNativeActive = false, prevInInterior = false, prevOverlayEnabled = false, prevFaded = false;
     bool prevShowBanner = false, prevShowTracker = false, prevHideCollected = false;
     bool prevMenuOpen = false, prevShowNearbyHud = false, prevHadToast = false;
+    bool prevMinimapOverlay = false, prevTelHeadingValid = false;
+    bool prevMinimapActive = false, prevMinimapScreenSpace = false;
+    Mat4Col prevMinimapComposite{};
+    float prevMinimapVpW = 0.0f, prevMinimapVpH = 0.0f;
+    float prevMinimapZPlane = 0.0f, prevMinimapZScale = 1.0f;
     int prevSyncDelay = 0;
+    int prevMinimapRange = 0, prevMinimapMaxIcons = 0;
     float prevIconScale = 0.0f, prevOpacity = 0.0f;
+    float prevMinimapIconScale = 0.0f;
+    float prevMinimapRectX = 0.0f, prevMinimapRectY = 0.0f, prevMinimapRectW = 0.0f, prevMinimapRectH = 0.0f;
+    float prevTelHeadingDeg = 0.0f, prevTelSpeedMs = 0.0f;
+    double prevTelWx = 0.0, prevTelWy = 0.0, prevTelWz = 0.0;
+    double prevMinimapPresentSec = 0.0;
     MapSource prevSource = MapSource::MapGenie;
     MarkerRef prevHovered{}, prevPinned{};
     size_t prevCollectedCount = 0;
@@ -508,7 +523,20 @@ void OverlayWindow::threadMain() {
             }
         }
 
-        syncToGameWindow();
+        PlayerTelemetry tel = m_bridge ? m_bridge->readTelemetry() : PlayerTelemetry{};
+        syncToGameWindow(tel);
+
+        if (!m_state.nativeMap.active && m_state.cfg.overlayEnabled && m_state.cfg.minimapOverlay &&
+            tel.valid && !tel.screenFadedOut) {
+            const int effMinimapSyncMs = m_state.cfg.autoSync ? m_mapCam.autoMinimapSyncDelayMs()
+                                                              : m_state.cfg.syncDelayMs;
+            m_mapCam.pollMinimapSynced(nowSec, effMinimapSyncMs, tel.wx, tel.wy, tel.wz,
+                                       static_cast<float>(m_width), static_cast<float>(m_height),
+                                       m_state.minimapSnap);
+        } else {
+            m_mapCam.clearMinimapSync();
+            m_state.minimapSnap = MinimapSnapshot{};
+        }
 
         const float cameraViewportW = m_state.nativeMap.vpW;
         const float cameraViewportH = m_state.nativeMap.vpH;
@@ -521,7 +549,6 @@ void OverlayWindow::threadMain() {
                     loggedProjectionW, loggedProjectionH, cameraViewportW, cameraViewportH, m_width, m_height, m_dpi);
         }
 
-        PlayerTelemetry tel = m_bridge ? m_bridge->readTelemetry() : PlayerTelemetry{};
         if (probeOut.is_open() && probeLines < 3000 && nowSec >= probeNextSec) {
             probeNextSec = nowSec + 0.2;
             if (m_state.nativeMap.active && m_mapCam.readObjects(probeCam.data(), probeMgr.data(), kProbeBytes)) {
@@ -598,32 +625,87 @@ void OverlayWindow::threadMain() {
         if (m_visible && m_d2dCtx && m_swapChain) {
             const size_t curCollectedCount = m_state.data.progress.collected.size();
             const bool hasToast = m_state.toastTimer > 0.0;
-            const bool animatedOrInteractive = m_state.menuOpen || m_state.pinnedMarker.valid() ||
-                                               hasToast || m_state.cfg.showNearbyHud ||
-                                               m_state.cfg.cursorProbe > 0;
-            const bool stateChanged = !hasPrevRender ||
-                !prevComposite.equals(m_state.nativeMap.fullComposite) ||
-                prevZPlane != m_state.nativeMap.zPlane ||
-                prevVpW != m_state.nativeMap.vpW || prevVpH != m_state.nativeMap.vpH ||
-                prevWidth != m_width || prevHeight != m_height || prevDpi != m_dpi ||
-                prevNativeActive != m_state.nativeMap.active ||
-                prevInInterior != m_state.nativeMap.inInterior ||
-                prevMenuOpen != m_state.menuOpen ||
-                prevShowNearbyHud != m_state.cfg.showNearbyHud ||
-                prevHadToast != hasToast ||
-                prevOverlayEnabled != m_state.cfg.overlayEnabled ||
-                prevFaded != tel.screenFadedOut ||
-                prevShowBanner != m_state.cfg.showMapBanner ||
-                prevShowTracker != m_state.cfg.showTracker ||
-                prevHideCollected != m_state.cfg.hideCollected ||
-                prevSyncDelay != m_state.cfg.syncDelayMs ||
-                prevIconScale != m_state.cfg.iconScale ||
-                prevOpacity != m_state.cfg.overlayOpacity ||
-                prevSource != m_state.cfg.source ||
-                prevHovered != m_state.hoveredMarker ||
-                prevPinned != m_state.pinnedMarker ||
-                prevCollectedCount != curCollectedCount;
-            const bool shouldRender = animatedOrInteractive || stateChanged;
+            const bool minimapOnly = !m_state.nativeMap.active && !m_state.menuOpen &&
+                                     !m_state.cfg.showNearbyHud && !hasToast &&
+                                     m_state.cfg.overlayEnabled && m_state.cfg.minimapOverlay &&
+                                     tel.valid && !tel.screenFadedOut;
+
+            bool shouldRender = false;
+            if (minimapOnly) {
+                const bool intervalReady = !hasPrevRender || (nowSec - prevMinimapPresentSec >= 0.033);
+                float dHeading = std::fabs(tel.camHeadingDeg - prevTelHeadingDeg);
+                if (dHeading > 180.0f) dHeading = 360.0f - dHeading;
+                const double dPos = std::hypot(tel.wx - prevTelWx, tel.wy - prevTelWy);
+
+                const bool minimapMetaChanged = !hasPrevRender ||
+                    prevWidth != m_width || prevHeight != m_height || prevDpi != m_dpi ||
+                    prevNativeActive != m_state.nativeMap.active ||
+                    prevMenuOpen != m_state.menuOpen ||
+                    prevShowNearbyHud != m_state.cfg.showNearbyHud ||
+                    prevHadToast != hasToast ||
+                    prevOverlayEnabled != m_state.cfg.overlayEnabled ||
+                    prevFaded != tel.screenFadedOut ||
+                    prevOpacity != m_state.cfg.overlayOpacity ||
+                    prevSource != m_state.cfg.source ||
+                    prevCollectedCount != curCollectedCount ||
+                    prevMinimapOverlay != m_state.cfg.minimapOverlay ||
+                    prevMinimapRange != m_state.cfg.minimapOverlayRange ||
+                    prevMinimapMaxIcons != m_state.cfg.minimapMaxIcons ||
+                    prevMinimapIconScale != m_state.cfg.minimapIconScale ||
+                    prevMinimapRectX != m_state.cfg.minimapRectX ||
+                    prevMinimapRectY != m_state.cfg.minimapRectY ||
+                    prevMinimapRectW != m_state.cfg.minimapRectW ||
+                    prevMinimapRectH != m_state.cfg.minimapRectH ||
+                    prevMinimapActive != m_state.minimapSnap.active ||
+                    prevMinimapScreenSpace != m_state.minimapSnap.screenSpace ||
+                    prevMinimapVpW != m_state.minimapSnap.vpW ||
+                    prevMinimapVpH != m_state.minimapSnap.vpH ||
+                    prevMinimapZPlane != m_state.minimapSnap.zPlane ||
+                    prevMinimapZScale != m_state.minimapSnap.zScale ||
+                    (std::fabs(tel.wz - prevTelWz) > 0.05) ||
+                    prevTelHeadingValid != tel.headingValid;
+                const bool minimapCamChanged = m_state.minimapSnap.active &&
+                                               !prevMinimapComposite.equals(m_state.minimapSnap.fullComposite);
+                const bool minimapMoved = (dPos >= 0.25) ||
+                                          (tel.headingValid && dHeading >= 0.5f) ||
+                                          (std::fabs(tel.speedMs - prevTelSpeedMs) >= 1.5f);
+                shouldRender = minimapMetaChanged || minimapCamChanged || (intervalReady && minimapMoved);
+            } else {
+                const bool animatedOrInteractive = m_state.menuOpen || m_state.pinnedMarker.valid() ||
+                                                   hasToast || m_state.cfg.showNearbyHud ||
+                                                   m_state.cfg.cursorProbe > 0;
+                const bool stateChanged = !hasPrevRender ||
+                    !prevComposite.equals(m_state.nativeMap.fullComposite) ||
+                    prevZPlane != m_state.nativeMap.zPlane ||
+                    prevVpW != m_state.nativeMap.vpW || prevVpH != m_state.nativeMap.vpH ||
+                    prevWidth != m_width || prevHeight != m_height || prevDpi != m_dpi ||
+                    prevNativeActive != m_state.nativeMap.active ||
+                    prevInInterior != m_state.nativeMap.inInterior ||
+                    prevMenuOpen != m_state.menuOpen ||
+                    prevShowNearbyHud != m_state.cfg.showNearbyHud ||
+                    prevHadToast != hasToast ||
+                    prevOverlayEnabled != m_state.cfg.overlayEnabled ||
+                    prevMinimapOverlay != m_state.cfg.minimapOverlay ||
+                    prevMinimapActive != m_state.minimapSnap.active ||
+                    prevMinimapScreenSpace != m_state.minimapSnap.screenSpace ||
+                    prevMinimapVpW != m_state.minimapSnap.vpW ||
+                    prevMinimapVpH != m_state.minimapSnap.vpH ||
+                    prevMinimapZPlane != m_state.minimapSnap.zPlane ||
+                    prevMinimapZScale != m_state.minimapSnap.zScale ||
+                    (m_state.minimapSnap.active && !prevMinimapComposite.equals(m_state.minimapSnap.fullComposite)) ||
+                    prevFaded != tel.screenFadedOut ||
+                    prevShowBanner != m_state.cfg.showMapBanner ||
+                    prevShowTracker != m_state.cfg.showTracker ||
+                    prevHideCollected != m_state.cfg.hideCollected ||
+                    prevSyncDelay != m_state.cfg.syncDelayMs ||
+                    prevIconScale != m_state.cfg.iconScale ||
+                    prevOpacity != m_state.cfg.overlayOpacity ||
+                    prevSource != m_state.cfg.source ||
+                    prevHovered != m_state.hoveredMarker ||
+                    prevPinned != m_state.pinnedMarker ||
+                    prevCollectedCount != curCollectedCount;
+                shouldRender = animatedOrInteractive || stateChanged;
+            }
 
             if (shouldRender) {
                 // Only wait on the DXGI frame-latency waitable right before an actual render/Present
@@ -653,6 +735,14 @@ void OverlayWindow::threadMain() {
                     prevShowNearbyHud = m_state.cfg.showNearbyHud;
                     prevHadToast = hasToast;
                     prevOverlayEnabled = m_state.cfg.overlayEnabled;
+                    prevMinimapOverlay = m_state.cfg.minimapOverlay;
+                    prevMinimapActive = m_state.minimapSnap.active;
+                    prevMinimapScreenSpace = m_state.minimapSnap.screenSpace;
+                    prevMinimapVpW = m_state.minimapSnap.vpW;
+                    prevMinimapVpH = m_state.minimapSnap.vpH;
+                    prevMinimapZPlane = m_state.minimapSnap.zPlane;
+                    prevMinimapZScale = m_state.minimapSnap.zScale;
+                    prevMinimapComposite = m_state.minimapSnap.fullComposite;
                     prevFaded = tel.screenFadedOut;
                     prevShowBanner = m_state.cfg.showMapBanner;
                     prevShowTracker = m_state.cfg.showTracker;
@@ -664,12 +754,28 @@ void OverlayWindow::threadMain() {
                     prevHovered = m_state.hoveredMarker;
                     prevPinned = m_state.pinnedMarker;
                     prevCollectedCount = curCollectedCount;
+                    prevMinimapRange = m_state.cfg.minimapOverlayRange;
+                    prevMinimapMaxIcons = m_state.cfg.minimapMaxIcons;
+                    prevMinimapIconScale = m_state.cfg.minimapIconScale;
+                    prevMinimapRectX = m_state.cfg.minimapRectX;
+                    prevMinimapRectY = m_state.cfg.minimapRectY;
+                    prevMinimapRectW = m_state.cfg.minimapRectW;
+                    prevMinimapRectH = m_state.cfg.minimapRectH;
+                    prevTelWx = tel.wx;
+                    prevTelWy = tel.wy;
+                    prevTelWz = tel.wz;
+                    prevTelHeadingDeg = tel.camHeadingDeg;
+                    prevTelHeadingValid = tel.headingValid;
+                    prevTelSpeedMs = tel.speedMs;
+                    if (minimapOnly) {
+                        prevMinimapPresentSec = nowSec;
+                    }
                 } else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
                     hasPrevRender = false;
                     initGraphics(m_width, m_height);
                 }
             } else {
-                Sleep(8);
+                Sleep((minimapOnly && !m_state.minimapSnap.active) ? 16 : 8);
             }
         } else {
             hasPrevRender = false;

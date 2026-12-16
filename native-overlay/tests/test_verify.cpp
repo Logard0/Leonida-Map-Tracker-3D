@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
     CHECK(cfg.quickCollectKey == 'C');
     CHECK(cfg.quickTeleportKey == 'G');
     CHECK(cfg.syncDelayMs == 40);
+    CHECK(cfg.minimapOverlay && cfg.minimapMaxIcons == 10 && cfg.minimapBlips == 0);
     cfg.syncDelayMs = 55;
     {
         CHECK(cfg.showTracker && cfg.trackerCorner == 1);
@@ -923,9 +924,9 @@ int main(int argc, char** argv) {
             CHECK(bookRule != nullptr && bookRule->sprite.empty() && bookRule->spriteHash == 0 &&
                   bookRule->styleHash == lmap::joaat("blip_style_investigation"));
             CHECK(iconRules.match("ATM", "Points of Interest") == nullptr);
-            // Style family (watches, clothes, magazine looks): the sunglasses emoji (catalog round 6)
+            // Style family (watches, clothes, magazine looks): clean colored dot (no emoji sprite)
             const lmap::MinimapIconRule* watchRule = iconRules.match("Watch", "Style");
-            CHECK(watchRule != nullptr && watchRule->sprite == "blip_emoji_sunglasses" &&
+            CHECK(watchRule != nullptr && watchRule->sprite.empty() && watchRule->spriteHash == 0 &&
                   watchRule->styleHash == lmap::joaat("blip_style_pickup_object"));
             for (const auto& rule : iconRules.rules()) {
                 bool named = false;
@@ -1334,6 +1335,8 @@ int main(int argc, char** argv) {
     st.menuOpen = true;
     st.pinnedMarker = {lmap::MapSource::Gamersky, 0};
     bool foundSyncMinus = false, foundSyncPlus = false, foundLangBtn = false;
+    bool foundMinimapBlips = false, foundMinimapOverlay = false;
+    bool foundMinimapMaxMinus = false, foundMinimapMaxPlus = false;
     for (const char* lang : {"zh", "en", "fr", "es"}) {  // es: no file, English shown
         st.cfg.uiLanguage = lang;
         st.texts.load(assetsDir / "data" / "lang", lang);
@@ -1341,14 +1344,23 @@ int main(int argc, char** argv) {
             st.activeTab = static_cast<lmap::MenuTab>(t);
             ui.render(d2dCtx.Get(), st, icons, tel, 1920.0f, 1080.0f);
             CHECK(!st.buttons.empty());
+            for (const auto& r : st.menuRows) {
+                if (t == 2 && r.kind == lmap::MenuListRow::Kind::SettingItem) {
+                    if (r.settingId == lmap::SET_MINIMAP_BLIPS) foundMinimapBlips = true;
+                    if (r.settingId == lmap::SET_MINIMAP_OVERLAY) foundMinimapOverlay = true;
+                }
+            }
             for (const auto& b : st.buttons) {
                 if (b.id == lmap::BTN_LANG_TOGGLE) foundLangBtn = true;
                 if (t == 2 && b.id == lmap::SET_SYNC_DELAY_MINUS) foundSyncMinus = true;
                 if (t == 2 && b.id == lmap::SET_SYNC_DELAY_PLUS) foundSyncPlus = true;
+                if (t == 2 && b.id == lmap::SET_MINIMAP_MAX_ICONS_MINUS) foundMinimapMaxMinus = true;
+                if (t == 2 && b.id == lmap::SET_MINIMAP_MAX_ICONS_PLUS) foundMinimapMaxPlus = true;
             }
         }
     }
-    CHECK(foundSyncMinus && foundSyncPlus && foundLangBtn);
+    CHECK(foundSyncMinus && foundSyncPlus && foundLangBtn &&
+          foundMinimapBlips && foundMinimapOverlay && foundMinimapMaxMinus && foundMinimapMaxPlus);
 
     {
         // Own presets in the menu, with real clicks and keys (files in the temporary folder)

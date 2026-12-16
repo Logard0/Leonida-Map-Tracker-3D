@@ -78,6 +78,8 @@ const UiStringDef kUiStrings[] = {
     {"ui.marker_opacity", L"Marker Opacity"},
     {"ui.merged", L"Merged"},
     {"ui.minimap_blips_nearest_uncollected", L"Minimap Blips (nearest uncollected)"},
+    {"ui.minimap_overlay_max_icons", L"Minimap Overlay Max Icons"},
+    {"ui.minimap_png_overlay", L"Minimap PNG Icon Overlay"},
     {"ui.motion_sync_delay", L"Motion Sync Delay ([ / ])"},
     {"ui.native_map_marker_overlay", L"Native Map Marker Overlay"},
     {"ui.nearby_collectibles", L"Nearby Collectibles"},

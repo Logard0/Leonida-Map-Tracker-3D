@@ -78,6 +78,11 @@ bool UiRenderer::init(ID2D1Factory1* d2dFactory, ID2D1DeviceContext* dc) {
 }
 
 void UiRenderer::shutdown() {
+    m_minimapCacheValid = false;
+    m_minimapCache.clear();
+    m_minimapDrawPins.clear();
+    m_minimapClipGeo.Reset();
+    m_minimapClipRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     m_brush.Reset();
     m_fontTitle.Reset();
     m_fontBody.Reset();
@@ -96,6 +101,7 @@ void UiRenderer::render(ID2D1DeviceContext* dc, OverlayAppState& st, IconAtlasMa
     st.buttons.clear();
     st.visiblePins.clear();
     st.trackerRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    st.minimapRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
 
     dc->BeginDraw();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -126,8 +132,13 @@ void UiRenderer::render(ID2D1DeviceContext* dc, OverlayAppState& st, IconAtlasMa
                 mark(st.nativeMap.camCenterX, st.nativeMap.camCenterY, 0x38E8FF, 10.0f);
                 mark(st.nativeMap.targetX, st.nativeMap.targetY, 0xFF2BD6, 6.0f);
             }
-        } else if (!st.menuOpen && st.cfg.showNearbyHud && tel.valid) {
-            renderNearbyHud(dc, st, icons, tel);
+        } else if (!st.menuOpen && tel.valid) {
+            if (st.cfg.overlayEnabled && st.cfg.minimapOverlay) {
+                renderMinimapOverlay(dc, st, icons, tel, st.minimapSnap);
+            }
+            if (st.cfg.showNearbyHud) {
+                renderNearbyHud(dc, st, icons, tel);
+            }
         }
 
         // 2. Floating Walkthrough Detail Card (shown when hovering a pin on native map OR pinning from menu)
@@ -138,7 +149,56 @@ void UiRenderer::render(ID2D1DeviceContext* dc, OverlayAppState& st, IconAtlasMa
 
         // 3. Compact Left-Side Control Menu (leaving the game's live native map visible beside it!)
         if (st.menuOpen) {
+            m_minimapCacheValid = false;  // force fresh minimap query when menu closes after filter/setting edits
             renderControlMenu(dc, st, icons, tel);
+
+            // Calibration frame for dragging & resizing the PNG minimap overlay to match the game HUD
+            if (st.cfg.minimapOverlay) {
+                const float mmL = st.cfg.minimapRectX * st.viewW;
+                const float mmT = st.cfg.minimapRectY * st.viewH;
+                const float mmW = st.cfg.minimapRectW * st.viewW;
+                const float mmH = st.cfg.minimapRectH * st.viewH;
+                st.minimapRect = D2D1::RectF(mmL, mmT, mmL + mmW, mmT + mmH);
+
+                const D2D1_RECT_F handleR = D2D1::RectF(
+                    st.minimapRect.right - 16.0f, st.minimapRect.bottom - 16.0f,
+                    st.minimapRect.right, st.minimapRect.bottom
+                );
+                const bool outsideMenu = !ptIn(st.menuRect, st.mouseX, st.mouseY);
+                const bool hoverHandle = outsideMenu && ptIn(handleR, st.mouseX, st.mouseY);
+                const bool hoverBox = outsideMenu && ptIn(st.minimapRect, st.mouseX, st.mouseY);
+
+                m_brush->SetColor(rgba(0x38E8FF, hoverBox ? 0.14f : 0.08f));
+                dc->FillRectangle(st.minimapRect, m_brush.Get());
+                m_brush->SetColor(rgba(hoverBox ? 0x7CF4FF : 0x38E8FF, hoverBox ? 0.95f : 0.80f));
+                dc->DrawRectangle(st.minimapRect, m_brush.Get(), hoverBox ? 2.0f : 1.5f);
+
+                // Subtle center crosshair to align with the player arrow on the in-game radar
+                const float mcx = mmL + mmW * 0.5f;
+                const float mcy = mmT + mmH * 0.5f;
+                m_brush->SetColor(rgba(0x38E8FF, 0.55f));
+                dc->DrawLine(D2D1::Point2F(mcx - 6.0f, mcy), D2D1::Point2F(mcx + 6.0f, mcy), m_brush.Get(), 1.0f);
+                dc->DrawLine(D2D1::Point2F(mcx, mcy - 6.0f), D2D1::Point2F(mcx, mcy + 6.0f), m_brush.Get(), 1.0f);
+
+                // Bottom-right 16x16 resize handle
+                m_brush->SetColor(rgba(hoverHandle ? 0xFF4DA6 : 0x38E8FF, hoverHandle ? 0.90f : 0.45f));
+                dc->FillRectangle(handleR, m_brush.Get());
+                m_brush->SetColor(rgba(0xFFFFFF, 0.92f));
+                dc->DrawLine(D2D1::Point2F(handleR.left + 4.0f, handleR.bottom - 3.0f),
+                             D2D1::Point2F(handleR.right - 3.0f, handleR.top + 4.0f), m_brush.Get(), 1.2f);
+                dc->DrawLine(D2D1::Point2F(handleR.left + 9.0f, handleR.bottom - 3.0f),
+                             D2D1::Point2F(handleR.right - 3.0f, handleR.top + 9.0f), m_brush.Get(), 1.2f);
+
+                // Short label strip along top edge of calibration frame
+                const D2D1_RECT_F lblR = D2D1::RectF(mmL + 2.0f, mmT + 2.0f, std::max(mmL + 2.0f, mmL + mmW - 2.0f),
+                                                     std::min(mmT + 20.0f, mmT + mmH - 2.0f));
+                m_brush->SetColor(rgba(0x0B101C, 0.78f));
+                dc->FillRectangle(lblR, m_brush.Get());
+                std::wstring mmLbl = tr(st, "ui.minimap_png_overlay");
+                m_brush->SetColor(rgba(0x38E8FF, 0.96f));
+                dc->DrawText(mmLbl.c_str(), static_cast<UINT32>(mmLbl.size()), m_fontSmallCenter.Get(),
+                             lblR, m_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
 
         // 4. Transient toast feedback
@@ -520,7 +580,15 @@ void UiRenderer::renderControlMenu(ID2D1DeviceContext* dc, OverlayAppState& st, 
     float panelW = std::clamp(st.viewW * 0.21f, 330.0f, 395.0f);
     float marginX = 20.0f;
     float marginY = 54.0f;
-    st.menuRect = D2D1::RectF(marginX, marginY, marginX + panelW, st.viewH - 26.0f);
+    float menuBottom = st.viewH - 26.0f;
+    if (st.cfg.minimapOverlay && !st.nativeMap.active) {
+        const float mmLeft = st.cfg.minimapRectX * st.viewW;
+        const float mmTop = st.cfg.minimapRectY * st.viewH;
+        if (mmLeft < marginX + panelW + 8.0f && mmTop > marginY + 340.0f) {
+            menuBottom = std::min(menuBottom, mmTop - 12.0f);
+        }
+    }
+    st.menuRect = D2D1::RectF(marginX, marginY, marginX + panelW, menuBottom);
 
     D2D1_ROUNDED_RECT panelRR = D2D1::RoundedRect(st.menuRect, 12.0f, 12.0f);
     m_brush->SetColor(rgba(0x0B101C, 0.95f * op));
@@ -765,6 +833,19 @@ void UiRenderer::renderControlMenu(ID2D1DeviceContext* dc, OverlayAppState& st, 
                     on = st.cfg.minimapBlips > 0;
                     if (on) { std::swprintf(vbuf, 64, L"%d", st.cfg.minimapBlips); val = vbuf; }
                     else val = tr(st, "ui.off");
+                    break;
+                case SET_MINIMAP_OVERLAY:
+                    name = tr(st, "ui.minimap_png_overlay");
+                    on = st.cfg.minimapOverlay;
+                    val = on ? tr(st, "ui.on_2") : tr(st, "ui.off");
+                    break;
+                case SET_MINIMAP_MAX_ICONS_PLUS:
+                    name = tr(st, "ui.minimap_overlay_max_icons");
+                    on = st.cfg.minimapOverlay;
+                    minusBtnId = SET_MINIMAP_MAX_ICONS_MINUS;
+                    plusBtnId = SET_MINIMAP_MAX_ICONS_PLUS;
+                    std::swprintf(vbuf, 64, L"%d", st.cfg.minimapMaxIcons);
+                    val = vbuf;
                     break;
                 case SET_TRACKER_CORNER: {
                     name = tr(st, "ui.collection_tracker_position"); on = true;
@@ -1076,6 +1157,246 @@ void UiRenderer::renderCollectTracker(ID2D1DeviceContext* dc, OverlayAppState& s
         m_brush->SetColor(rgba(0x8FA5C8, 0.95f));
         dc->DrawText(buf, static_cast<UINT32>(std::wcslen(buf)), m_fontSmallCenter.Get(),
                      D2D1::RectF(x0, ry, x1, ry + rowH - 2.0f), m_brush.Get());
+    }
+}
+
+void UiRenderer::renderMinimapOverlay(ID2D1DeviceContext* dc, OverlayAppState& st, IconAtlasManager& icons,
+                                      const PlayerTelemetry& tel, const MinimapSnapshot& minimapSnap) {
+    const float mmW = st.cfg.minimapRectW * st.viewW;
+    const float mmH = st.cfg.minimapRectH * st.viewH;
+    if (mmW < 16.0f || mmH < 16.0f) return;
+
+    const float mmX = st.cfg.minimapRectX * st.viewW;
+    const float mmY = st.cfg.minimapRectY * st.viewH;
+    const float mmR = mmX + mmW;
+    const float mmB = mmY + mmH;
+
+    const double speedFactor = std::clamp(1.0 + static_cast<double>(tel.speedMs) / 35.0, 1.0, 1.75);
+    const double effectiveRange = std::max(40.0, static_cast<double>(st.cfg.minimapOverlayRange) * speedFactor);
+    const size_t maxDrawIcons = static_cast<size_t>(std::clamp(st.cfg.minimapMaxIcons, 5, 40));
+
+    // Refresh nearest uncollected markers at ~10 Hz, when player moves > 5m, or when filter/progress/config changes
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsedSec = m_minimapCacheValid
+        ? std::chrono::duration<double>(now - m_minimapCacheTime).count()
+        : 1.0;
+    const double movedMeters = m_minimapCacheValid
+        ? std::hypot(tel.wx - m_minimapCacheWx, tel.wy - m_minimapCacheWy)
+        : 1e9;
+    const size_t collectedCount = st.data.progress.collected.size();
+    const bool needRefresh = !m_minimapCacheValid ||
+                             elapsedSec >= 0.10 ||
+                             movedMeters > 5.0 ||
+                             m_minimapCacheSource != st.cfg.source ||
+                             m_minimapCacheRange != st.cfg.minimapOverlayRange ||
+                             m_minimapCacheMaxIcons != st.cfg.minimapMaxIcons ||
+                             m_minimapCacheCollected != collectedCount;
+    if (needRefresh) {
+        const double queryRange = std::max({350.0, effectiveRange * 1.25,
+                                            static_cast<double>(st.cfg.minimapOverlayRange) * 1.75});
+        const size_t queryLimit = std::min<size_t>(40, std::max<size_t>(maxDrawIcons * 2, 24));
+        st.data.nearestUncollected(st.cfg.source, tel.wx - st.cfg.offsetWx, tel.wy - st.cfg.offsetWy,
+                                   queryRange, queryLimit, m_minimapCache);
+        m_minimapCacheTime = now;
+        m_minimapCacheValid = true;
+        m_minimapCacheWx = tel.wx;
+        m_minimapCacheWy = tel.wy;
+        m_minimapCacheSource = st.cfg.source;
+        m_minimapCacheRange = st.cfg.minimapOverlayRange;
+        m_minimapCacheMaxIcons = st.cfg.minimapMaxIcons;
+        m_minimapCacheCollected = collectedCount;
+    }
+
+    if (m_minimapCache.empty()) return;
+
+    const float baseR = std::clamp(11.0f * st.cfg.minimapIconScale, 6.0f, 18.0f);
+    const float bgR = baseR + 1.5f;
+    const float iconR = baseR * 0.90f;
+    const float fallbackR = baseR * 0.78f;
+    const float alpha = std::clamp(st.cfg.overlayOpacity, 0.25f, 1.0f);
+    const float pad = 2.0f;
+
+    m_minimapDrawPins.clear();
+    m_minimapDrawPins.reserve(std::min(m_minimapCache.size(), maxDrawIcons));
+
+    if (minimapSnap.active) {
+        // Primary path: live 3D minimap grcViewport projection
+        const double wz = std::isfinite(tel.wz)
+            ? minimapSnap.projZ(tel.wz)
+            : static_cast<double>(minimapSnap.zPlane);
+        const auto& c = minimapSnap.fullComposite.c;
+        const float zf = static_cast<float>(wz);
+        const float playerCw = c[0][3] * static_cast<float>(tel.wx) +
+                               c[1][3] * static_cast<float>(tel.wy) +
+                               c[2][3] * zf + c[3][3];
+        const bool validPlayerCw = std::isfinite(playerCw) && playerCw > 1e-4f;
+
+        for (const auto& n : m_minimapCache) {
+            if (m_minimapDrawPins.size() >= maxDrawIcons) break;
+
+            const double wx = n.wx + st.cfg.offsetWx;
+            const double wy = n.wy + st.cfg.offsetWy;
+            float nx = 0.0f, ny = 0.0f;
+            if (!minimapSnap.projectWorldToNorm(wx, wy, wz, nx, ny)) continue;
+
+            const float sx = minimapSnap.screenSpace ? (nx * st.viewW) : (mmX + nx * mmW);
+            const float sy = minimapSnap.screenSpace ? (ny * st.viewH) : (mmY + ny * mmH);
+            if (sx < mmX + pad || sx > mmR - pad || sy < mmY + pad || sy > mmB - pad) {
+                continue;
+            }
+
+            const float cw = c[0][3] * static_cast<float>(wx) +
+                             c[1][3] * static_cast<float>(wy) +
+                             c[2][3] * zf + c[3][3];
+            float depthScale = 1.0f;
+            if (validPlayerCw && std::isfinite(cw) && cw > 1e-4f) {
+                depthScale = std::clamp(std::sqrt(playerCw / cw), 0.68f, 1.08f);
+            }
+            const float depthAlpha = alpha * std::clamp(0.62f + 0.38f * depthScale, 0.58f, 1.0f);
+
+            const MapSource src = n.category
+                ? n.category->source
+                : (st.cfg.source == MapSource::MapGenie ? MapSource::MapGenie : MapSource::Gamersky);
+            m_minimapDrawPins.push_back({sx, sy, cw, depthScale, depthAlpha, src, n.category});
+        }
+    } else {
+        // Fallback path when grcViewport is unavailable: analytical 3D perspective camera
+        // (~48 deg pitch downward, 45 deg vertical FOV, player arrow anchored at normalized
+        // Y = 0.78 => ndcY = -0.56). Uses smoothed gameplay camera heading + speed zoom.
+        constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+        double cosH = 1.0;
+        double sinH = 0.0;
+        if (tel.headingValid) {
+            const double h = static_cast<double>(tel.camHeadingDeg) * kDegToRad;
+            cosH = std::cos(h);
+            sinH = std::sin(h);
+        }
+
+        const double pitchRad = 48.0 * kDegToRad;
+        const double sinP = std::sin(pitchRad);
+        const double cosP = std::cos(pitchRad);
+        const double tanHalfFovY = std::tan(22.5 * kDegToRad);  // 45 deg vertical FOV
+        const double aspect = std::max(0.25, static_cast<double>(mmW) / static_cast<double>(mmH));
+        const double halfWidthMeters = std::max(40.0, effectiveRange * 0.65);
+
+        // Anchor player (r=0, f=0, z=0) at normalized Y = 0.78 => ndcY = 1 - 2*0.78 = -0.56
+        constexpr double kPlayerNdcY = -0.56;
+        const double zcPlayer = halfWidthMeters / (tanHalfFovY * aspect);
+        const double ycPlayer = kPlayerNdcY * zcPlayer * tanHalfFovY;
+        const double camY = -ycPlayer * sinP - zcPlayer * cosP;
+        const double camZ = -ycPlayer * cosP + zcPlayer * sinP;
+
+        for (const auto& n : m_minimapCache) {
+            if (m_minimapDrawPins.size() >= maxDrawIcons) break;
+
+            const double dx = (n.wx + st.cfg.offsetWx) - tel.wx;
+            const double dy = (n.wy + st.cfg.offsetWy) - tel.wy;
+            const double localRight = dx * cosH + dy * sinH;
+            const double localForward = -dx * sinH + dy * cosH;
+
+            const double relF = localForward - camY;
+            const double zc = relF * cosP + camZ * sinP;
+            if (zc <= 1.0) continue;
+            const double yc = relF * sinP - camZ * cosP;
+
+            const double ndcX = localRight / (zc * tanHalfFovY * aspect);
+            const double ndcY = yc / (zc * tanHalfFovY);
+            const float sx = mmX + static_cast<float>(0.5 + 0.5 * ndcX) * mmW;
+            const float sy = mmY + static_cast<float>(0.5 - 0.5 * ndcY) * mmH;
+            if (sx < mmX + pad || sx > mmR - pad || sy < mmY + pad || sy > mmB - pad) {
+                continue;
+            }
+
+            const MapSource src = n.category
+                ? n.category->source
+                : (st.cfg.source == MapSource::MapGenie ? MapSource::MapGenie : MapSource::Gamersky);
+            m_minimapDrawPins.push_back({sx, sy, static_cast<float>(zc), 1.0f, alpha, src, n.category});
+        }
+    }
+
+    if (m_minimapDrawPins.empty()) return;
+
+    // Painter's order: draw farthest icons first so closer icons cleanly overlap them
+    std::sort(m_minimapDrawPins.begin(), m_minimapDrawPins.end(),
+              [](const MinimapDrawPin& a, const MinimapDrawPin& b) { return a.cw > b.cw; });
+
+    const D2D1_RECT_F mmRect = D2D1::RectF(mmX, mmY, mmR, mmB);
+    const float cornerR = std::clamp(mmH * 0.055f, 6.0f, 14.0f);
+    const bool clipRectChanged = !m_minimapClipGeo ||
+                                 m_minimapClipRect.left != mmRect.left ||
+                                 m_minimapClipRect.top != mmRect.top ||
+                                 m_minimapClipRect.right != mmRect.right ||
+                                 m_minimapClipRect.bottom != mmRect.bottom;
+    if (clipRectChanged) {
+        m_minimapClipGeo.Reset();
+        Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+        dc->GetFactory(&factory);
+        if (factory) {
+            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(mmRect, cornerR, cornerR);
+            if (SUCCEEDED(factory->CreateRoundedRectangleGeometry(rr, &m_minimapClipGeo))) {
+                m_minimapClipRect = mmRect;
+            }
+        }
+    }
+
+    const bool useRoundedClip = (m_minimapClipGeo != nullptr);
+    if (useRoundedClip) {
+        dc->PushLayer(D2D1::LayerParameters(mmRect, m_minimapClipGeo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE), nullptr);
+    } else {
+        dc->PushAxisAlignedClip(mmRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+
+    // Pass 1: Subtle dark circular halo for readability over roads/buildings
+    for (const auto& p : m_minimapDrawPins) {
+        const float r = bgR * p.scale;
+        m_brush->SetColor(rgba(0x0A0E17, 0.80f * p.alpha));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(p.sx, p.sy), r, r), m_brush.Get());
+    }
+
+    // Pass 2: Colored outline rings matching world map pins
+    for (const auto& p : m_minimapDrawPins) {
+        ID2D1Bitmap* atlas = (p.src == MapSource::MapGenie) ? icons.mapgenieAtlas() : icons.gamerskyAtlas();
+        if (atlas && p.cat && p.cat->iconRect.valid()) {
+            const float r = bgR * p.scale;
+            m_brush->SetColor(rgba(p.cat->rgb, 0.90f * p.alpha));
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(p.sx, p.sy), r, r), m_brush.Get(), 1.1f);
+        }
+    }
+
+    // Pass 3: Back-to-back DrawBitmap calls grouped by atlas so Direct2D batches them on GPU
+    auto drawAtlasPass = [&](MapSource targetSrc, ID2D1Bitmap* atlas) {
+        if (!atlas) return;
+        for (const auto& p : m_minimapDrawPins) {
+            if (p.src != targetSrc || !p.cat || !p.cat->iconRect.valid()) continue;
+            const float r = iconR * p.scale;
+            const D2D1_RECT_F srcR = D2D1::RectF(
+                static_cast<float>(p.cat->iconRect.x),
+                static_cast<float>(p.cat->iconRect.y),
+                static_cast<float>(p.cat->iconRect.x + p.cat->iconRect.w),
+                static_cast<float>(p.cat->iconRect.y + p.cat->iconRect.h)
+            );
+            const D2D1_RECT_F dstR = D2D1::RectF(p.sx - r, p.sy - r, p.sx + r, p.sy + r);
+            dc->DrawBitmap(atlas, dstR, p.alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, srcR);
+        }
+    };
+    drawAtlasPass(MapSource::MapGenie, icons.mapgenieAtlas());
+    drawAtlasPass(MapSource::Gamersky, icons.gamerskyAtlas());
+
+    // Pass 4: Fallback dots for markers without a valid atlas icon
+    for (const auto& p : m_minimapDrawPins) {
+        ID2D1Bitmap* atlas = (p.src == MapSource::MapGenie) ? icons.mapgenieAtlas() : icons.gamerskyAtlas();
+        if (!atlas || !p.cat || !p.cat->iconRect.valid()) {
+            const float r = fallbackR * p.scale;
+            const uint32_t col = p.cat ? p.cat->rgb : 0x38E8FF;
+            m_brush->SetColor(rgba(col, p.alpha));
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(p.sx, p.sy), r, r), m_brush.Get());
+        }
+    }
+
+    if (useRoundedClip) {
+        dc->PopLayer();
+    } else {
+        dc->PopAxisAlignedClip();
     }
 }
 
